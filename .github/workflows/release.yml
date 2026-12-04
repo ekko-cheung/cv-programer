@@ -1,56 +1,158 @@
-name: Release
+name: Desktop CI and Release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  build:
+  desktop:
+    name: ${{ matrix.target }}/${{ matrix.arch }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            args: --target aarch64-apple-darwin
-          - os: macos-latest
-            args: --target x86_64-apple-darwin
-          - os: windows-latest
-            args: ""
+          - os: macos-15
+            target: darwin
+            arch: arm64
+            format: dmg
+            artifact: "*.dmg"
+          - os: macos-15-intel
+            target: darwin
+            arch: amd64
+            format: dmg
+            artifact: "*.dmg"
+          - os: windows-2025
+            target: windows
+            arch: amd64
+            format: nsis
+            artifact: "*-setup.exe"
     runs-on: ${{ matrix.os }}
+    env:
+      # Go 1.26 is the last series that supports the macOS 12 deployment target.
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
         with:
-          version: 10
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-go@v7
         with:
-          node-version: 22
-          cache: pnpm
+          go-version: "1.26.x"
+          cache-dependency-path: go.sum
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ contains(matrix.args, 'darwin') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - name: Check Go and Viva code
+        shell: bash
+        run: |
+          go vet ./...
+          go tool viva vet
 
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
+      - name: Run tests
+        run: go test ./... -count=1
 
-      - run: pnpm install --frozen-lockfile
-
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
-
-      - uses: tauri-apps/tauri-action@v0
+      - name: Run the Viva headless app
+        shell: bash
+        timeout-minutes: 3
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VIVA_HEADLESS: "1"
+        run: |
+          mkdir -p build/ci
+          go build -tags vivahead -o build/ci/cv-programer-headless.exe .
+          build/ci/cv-programer-headless.exe <<'COMMANDS' | tee build/ci/headless.log
+          expect text "Nothing here yet. Copy something to get started." within 5000
+          expect named
+          expect layout clean
+          click "Pin window"
+          expect text "Unpin window" within 5000
+          click Settings
+          expect text "Settings" within 5000
+          expect named
+          expect layout clean
+          quit
+          COMMANDS
+          grep -q '^ok ready ' build/ci/headless.log
+          if grep -q '^error' build/ci/headless.log; then
+            exit 1
+          fi
+
+      - name: Use the release tag as the package version
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a tag in the form vX.Y.Z"
+            exit 1
+          fi
+          awk -v version="$version" '/^version = / { print "version = \"" version "\""; next } { print }' viva.toml > viva-release.toml
+          mv viva-release.toml viva.toml
+
+      - name: Set up NSIS
+        if: runner.os == 'Windows' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        run: |
+          if (Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue) { exit 0 }
+          $directories = @("${env:ProgramFiles(x86)}\NSIS", "$env:ProgramFiles\NSIS")
+          $directory = $directories | Where-Object { Test-Path (Join-Path $_ 'makensis.exe') } | Select-Object -First 1
+          if (-not $directory) {
+            choco install nsis --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $directory = $directories | Where-Object { Test-Path (Join-Path $_ 'makensis.exe') } | Select-Object -First 1
+          }
+          if (-not $directory) { throw "Could not locate makensis.exe after installing NSIS." }
+          $directory >> $env:GITHUB_PATH
+
+      - name: Package the application
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        run: go tool viva package --target ${{ matrix.target }} --arch ${{ matrix.arch }} --format ${{ matrix.format }}
+
+      - name: Upload the installer
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "CV Programer ${{ github.ref_name }}"
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
+          name: cv-programer-${{ matrix.target }}-${{ matrix.arch }}
+          path: build/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cv-programer-*
+          merge-multiple: true
+          path: release-files
+
+      - name: Upload installers to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" != "true" ]]; then
+              echo "Release $RELEASE_TAG is already published"
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" release-files/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" release-files/* --draft --verify-tag --title "CV Programer $RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
+          fi

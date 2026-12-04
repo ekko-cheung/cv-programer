@@ -1,10 +1,14 @@
 .DS_Store
-node_modules
-/build
-/.svelte-kit
-/package
+/build/
+/cv-programer
+/cv-programer.exe
 .env
 .env.*
 !.env.example
-vite.config.js.timestamp-*
-vite.config.ts.timestamp-*
+
+# Generated files from earlier builds in an existing checkout.
+node_modules/
+/.svelte-kit/
+/package/
+/src-tauri/target/
+/src-tauri/gen/
