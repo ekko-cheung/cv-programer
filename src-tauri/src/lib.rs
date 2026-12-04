@@ -1,4 +1,5 @@
 mod classify;
+mod clipboard_metadata;
 mod s3;
 mod settings;
 mod store;
@@ -23,6 +24,7 @@ pub struct AppState {
     pub blob_dir: PathBuf,
     pub settings: Mutex<Settings>,
     panel_pinned: AtomicBool,
+    last_paste_sequence: Mutex<Option<u64>>,
     pub sync_lock: Mutex<()>,
     pub sync_dirty: AtomicBool,
     pub sync_status: Mutex<syncer::Status>,
@@ -188,6 +190,7 @@ fn hide_panel(app: AppHandle) {
 fn paste_item(app: AppHandle, state: State, id: i64) -> Result<(), String> {
     let (kind, content, blob) = state.store.content(id).map_err(err)?.ok_or("item not found")?;
     let ctx = ClipboardContext::new().map_err(err)?;
+    let mut last_paste_sequence = state.last_paste_sequence.lock().unwrap();
     match kind.as_str() {
         "image" => {
             let img = RustImageData::from_path(&blob.ok_or("missing image")?).map_err(err)?;
@@ -196,6 +199,8 @@ fn paste_item(app: AppHandle, state: State, id: i64) -> Result<(), String> {
         "file" => ctx.set_files(content.lines().map(String::from).collect()).map_err(err)?,
         _ => ctx.set_text(content).map_err(err)?,
     }
+    *last_paste_sequence = clipboard_metadata::sequence();
+    drop(last_paste_sequence);
     state.store.touch(id).map_err(err)?;
     hide_panel(app.clone());
     let handle = app.clone();
@@ -317,6 +322,7 @@ pub fn run() {
                 blob_dir,
                 settings: Mutex::new(settings),
                 panel_pinned: AtomicBool::new(false),
+                last_paste_sequence: Mutex::new(None),
                 sync_lock: Mutex::new(()),
                 sync_dirty: AtomicBool::new(false),
                 sync_status: Mutex::new(syncer::Status::default()),

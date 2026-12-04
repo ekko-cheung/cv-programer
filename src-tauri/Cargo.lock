@@ -655,6 +655,8 @@ dependencies = [
  "clipboard-rs",
  "enigo",
  "keyring",
+ "objc2",
+ "objc2-app-kit",
  "regex",
  "rusqlite",
  "rust-s3",
@@ -665,6 +667,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -5,7 +5,19 @@
   import { combo, isMac } from "$lib/platform";
   import { applyFonts, type Appearance } from "$lib/appearance";
 
-  type Item = { id: number; kind: string; category: string; preview: string; blob: string | null; created: number; pinned: boolean; sync: boolean };
+  type Item = {
+    id: number;
+    kind: string;
+    category: string;
+    preview: string;
+    blob: string | null;
+    copied_at: number;
+    source_app: string | null;
+    size_bytes: number | null;
+    file_count: number | null;
+    pinned: boolean;
+    sync: boolean;
+  };
   type Count = { category: string; count: number };
 
   const TABS = [
@@ -56,12 +68,29 @@
 
   async function remove(i: Item) { await invoke("delete_item", { id: i.id }); load(); }
 
-  function ago(ms: number) {
-    const s = (Date.now() - ms) / 1000;
-    if (s < 60) return "now";
-    if (s < 3600) return `${Math.floor(s / 60)}m`;
-    if (s < 86400) return `${Math.floor(s / 3600)}h`;
-    return `${Math.floor(s / 86400)}d`;
+  function copyTime(ms: number) {
+    const date = new Date(ms);
+    if (ms <= 0 || !Number.isFinite(date.getTime())) return null;
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const day = `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(":");
+    return `${day} ${time}`;
+  }
+
+  function contentSize(item: Item) {
+    if (item.file_count !== null) {
+      return item.file_count === 1 ? "1 file" : `${item.file_count} files`;
+    }
+    const bytes = item.size_bytes;
+    let size = null;
+    if (bytes !== null) {
+      if (bytes >= 1024 ** 2) size = `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+      else if (bytes >= 1024) size = `${(bytes / 1024).toFixed(1)} KiB`;
+      else size = `${bytes} B`;
+    }
+    const dimensions = item.kind === "image" && /^Image \d+×\d+$/.test(item.preview)
+      ? item.preview.slice("Image ".length) : null;
+    return [dimensions, size].filter(Boolean).join(" · ") || "Unknown size";
   }
 
   async function move(d: number) {
@@ -118,6 +147,7 @@
   </nav>
   <div class="list" bind:this={listEl}>
     {#each items as it, idx (it.id)}
+      {@const copied = copyTime(it.copied_at)}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="row" class:sel={idx === sel} onmousemove={() => (sel = idx)} ondblclick={() => paste(it)} onclick={() => paste(it)}>
         <span class="tag {it.category}">{it.category}</span>
@@ -127,14 +157,22 @@
           {:else}
             <div class="text" class:mono={it.category === "code"}>{it.preview}</div>
           {/if}
-        </div>
-        <div class="meta">
-          <span class="time">{ago(it.created)}</span>
-          <div class="acts">
-            <button title="Sync" class:active={it.sync} onclick={(e) => { e.stopPropagation(); toggle(it, "sync"); }}>☁</button>
-            <button title="Pin ({combo('P')})" class:active={it.pinned} onclick={(e) => { e.stopPropagation(); toggle(it, "pinned"); }}>📌</button>
-            <button title="Delete" onclick={(e) => { e.stopPropagation(); remove(it); }}>✕</button>
+          <div class="details">
+            <span class="source" title={it.source_app ?? "Unknown source"}>{it.source_app ?? "Unknown source"}</span>
+            <span aria-hidden="true">·</span>
+            <span>{contentSize(it)}</span>
+            <span aria-hidden="true">·</span>
+            {#if copied}
+              <time datetime={copied.replace(" ", "T")}>{copied}</time>
+            {:else}
+              <span>Unknown copy time</span>
+            {/if}
           </div>
+        </div>
+        <div class="acts">
+          <button title="Sync" class:active={it.sync} onclick={(e) => { e.stopPropagation(); toggle(it, "sync"); }}>☁</button>
+          <button title="Pin ({combo('P')})" class:active={it.pinned} onclick={(e) => { e.stopPropagation(); toggle(it, "pinned"); }}>📌</button>
+          <button title="Delete" onclick={(e) => { e.stopPropagation(); remove(it); }}>✕</button>
         </div>
         {#if idx < 9}<kbd>{combo(String(idx + 1))}</kbd>{/if}
       </div>
@@ -167,10 +205,11 @@
   .text { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; white-space: pre-wrap; max-height: 2.8em; }
   .mono { font-family: var(--font-mono); font-size: 12px; }
   img { max-height: 72px; max-width: 100%; border-radius: 6px; display: block; }
-  .meta { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex: none; }
-  .time { font-size: 11px; color: var(--muted); }
-  .acts { display: none; gap: 2px; }
-  .row.sel .acts { display: flex; } .row.sel .time { display: none; }
+  .details { display: flex; align-items: baseline; gap: 6px; margin-top: 3px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .source { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .details time { font-variant-numeric: tabular-nums; }
+  .acts { display: flex; flex: none; gap: 2px; visibility: hidden; }
+  .row.sel .acts { visibility: visible; }
   .acts button { padding: 2px 5px; border-radius: 6px; opacity: 0.5; font-size: 12px; }
   .acts button:hover, .acts button.active { opacity: 1; background: var(--chip); }
   kbd { font: 11px var(--font-mono); color: var(--muted); flex: none; min-width: 28px; text-align: right; white-space: nowrap; }

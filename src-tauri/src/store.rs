@@ -13,7 +13,10 @@ pub struct Item {
     pub category: String,
     pub preview: String,
     pub blob: Option<String>,
-    pub created: i64,
+    pub copied_at: i64,
+    pub source_app: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub file_count: Option<i64>,
     pub pinned: bool,
     pub sync: bool,
 }
@@ -28,6 +31,7 @@ pub struct Upload {
     pub blob: Option<String>,
     pub hash: String,
     pub created: i64,
+    pub source_app: Option<String>,
 }
 
 pub struct NewItem {
@@ -36,12 +40,12 @@ pub struct NewItem {
     pub content: String,
     pub blob: Option<String>,
     pub hash: String,
+    pub copied_at: i64,
+    pub source_app: Option<String>,
 }
 
 const PREVIEW_CHARS: usize = 300;
-const SELECT: &str = "SELECT id, kind, category, preview, blob, created, pinned, sync FROM items";
-
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -50,7 +54,7 @@ fn now_ms() -> i64 {
 
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512;
              CREATE TABLE IF NOT EXISTS items(
@@ -73,19 +77,34 @@ impl Store {
         )?;
         // synced: 0 = not uploaded, 1 = uploaded (or pulled), 2 = skipped (too large / unreadable).
         let _ = conn.execute("ALTER TABLE items ADD COLUMN synced INTEGER NOT NULL DEFAULT 0", []);
+        let tx = conn.transaction()?;
+        let has_column = |name: &str| {
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name=?1)", [name], |r| r.get::<_, bool>(0))
+        };
+        if !has_column("source_app")? {
+            tx.execute("ALTER TABLE items ADD COLUMN source_app TEXT", [])?;
+        }
+        if !has_column("copied_at")? {
+            tx.execute("ALTER TABLE items ADD COLUMN copied_at INTEGER", [])?;
+            tx.execute("UPDATE items SET copied_at=created", [])?;
+        }
+        tx.commit()?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
     /// Inserts a new item, or bumps an existing one with the same hash to the top.
     pub fn upsert(&self, it: NewItem) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
-        let now = now_ms();
-        let bumped = c.execute("UPDATE items SET created=?1 WHERE hash=?2", params![now, it.hash])?;
+        let bumped = c.execute(
+            "UPDATE items SET created=MAX(created,?1), copied_at=?1, source_app=?2 WHERE hash=?3",
+            params![it.copied_at, it.source_app, it.hash],
+        )?;
         if bumped == 0 {
             let preview: String = it.content.chars().take(PREVIEW_CHARS).collect();
             c.execute(
-                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![uuid::Uuid::new_v4().to_string(), it.kind, it.category, preview, it.content, it.blob, it.hash, now],
+                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",
+                params![uuid::Uuid::new_v4().to_string(), it.kind, it.category, preview, it.content, it.blob, it.hash, it.copied_at, it.source_app],
             )?;
         }
         Ok(())
@@ -94,10 +113,14 @@ impl Store {
     pub fn list(&self, category: Option<&str>, query: &str, limit: i64) -> rusqlite::Result<Vec<Item>> {
         let c = self.conn.lock().unwrap();
         let like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
-        let sql = format!(
-            "{SELECT} WHERE (?1 IS NULL OR category=?1) AND content LIKE ?2 ESCAPE '\\' ORDER BY pinned DESC, created DESC LIMIT ?3"
-        );
-        let mut st = c.prepare(&sql)?;
+        let mut st = c.prepare(
+            "SELECT id, kind, category, preview, blob, COALESCE(copied_at,created), source_app,
+                    CASE WHEN kind='text' THEN length(CAST(content AS BLOB)) END,
+                    CASE WHEN kind='file' THEN length(content)-length(replace(content,char(10),''))+1 END,
+                    pinned, sync
+               FROM items WHERE (?1 IS NULL OR category=?1) AND content LIKE ?2 ESCAPE '\\'
+              ORDER BY pinned DESC, created DESC LIMIT ?3",
+        )?;
         let rows = st.query_map(params![category, like, limit], |r| {
             Ok(Item {
                 id: r.get(0)?,
@@ -105,12 +128,25 @@ impl Store {
                 category: r.get(2)?,
                 preview: r.get(3)?,
                 blob: r.get(4)?,
-                created: r.get(5)?,
-                pinned: r.get::<_, i64>(6)? != 0,
-                sync: r.get::<_, i64>(7)? != 0,
+                copied_at: r.get(5)?,
+                source_app: r.get(6)?,
+                size_bytes: r.get(7)?,
+                file_count: r.get(8)?,
+                pinned: r.get::<_, i64>(9)? != 0,
+                sync: r.get::<_, i64>(10)? != 0,
             })
         })?;
-        rows.collect()
+        let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(st);
+        drop(c);
+        for item in &mut items {
+            if item.kind == "image" {
+                item.size_bytes = item.blob.as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .and_then(|metadata| i64::try_from(metadata.len()).ok());
+            }
+        }
+        Ok(items)
     }
 
     /// Returns (kind, full content, blob path) for an item.
@@ -123,7 +159,10 @@ impl Store {
     }
 
     pub fn touch(&self, id: i64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute("UPDATE items SET created=?1 WHERE id=?2", params![now_ms(), id])?;
+        self.conn.lock().unwrap().execute(
+            "UPDATE items SET copied_at=COALESCE(copied_at,created), created=?1 WHERE id=?2",
+            params![now_ms(), id],
+        )?;
         Ok(())
     }
 
@@ -202,7 +241,7 @@ impl Store {
     pub fn pending_uploads(&self, categories: &[String]) -> rusqlite::Result<Vec<Upload>> {
         let c = self.conn.lock().unwrap();
         let mut sql = String::from(
-            "SELECT id, uuid, kind, category, content, blob, hash, created FROM items WHERE synced=0 AND kind!='file' AND (sync=1",
+            "SELECT id, uuid, kind, category, content, blob, hash, COALESCE(copied_at,created), source_app FROM items WHERE synced=0 AND kind!='file' AND (sync=1",
         );
         if !categories.is_empty() {
             sql.push_str(&format!(" OR category IN ({})", vec!["?"; categories.len()].join(",")));
@@ -219,6 +258,7 @@ impl Store {
                 blob: r.get(5)?,
                 hash: r.get(6)?,
                 created: r.get(7)?,
+                source_app: r.get(8)?,
             })
         })?;
         rows.collect()
@@ -238,8 +278,9 @@ impl Store {
         }
         let preview: String = it.content.chars().take(PREVIEW_CHARS).collect();
         let n = c.execute(
-            "INSERT OR IGNORE INTO items(uuid,kind,category,preview,content,blob,hash,created,sync,synced) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,1)",
-            params![it.uuid, it.kind, it.category, preview, it.content, it.blob, it.hash, it.created],
+            "INSERT OR IGNORE INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,sync,synced)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,1)",
+            params![it.uuid, it.kind, it.category, preview, it.content, it.blob, it.hash, it.created, it.source_app],
         )?;
         Ok(n > 0)
     }
@@ -291,7 +332,85 @@ mod tests {
     }
 
     fn text(content: &str, category: &'static str) -> NewItem {
-        NewItem { kind: "text", category, content: content.into(), blob: None, hash: format!("h-{content}") }
+        NewItem {
+            kind: "text",
+            category,
+            content: content.into(),
+            blob: None,
+            hash: format!("h-{content}"),
+            copied_at: now_ms(),
+            source_app: None,
+        }
+    }
+
+    #[test]
+    fn copy_metadata_survives_paste_and_updates_on_recopy() {
+        let s = temp_store("copy-metadata");
+        let content = "汉é".repeat(200);
+        s.upsert(NewItem { copied_at: 100, source_app: Some("Editor".into()), ..text(&content, "text") }).unwrap();
+        let mut items = s.list(None, "", 10).unwrap();
+        let first = items.pop().unwrap();
+        s.set_flag(first.id, "pinned", true).unwrap();
+        s.touch(first.id).unwrap();
+        let pasted = s.list(None, "", 10).unwrap().pop().unwrap();
+        assert_eq!(pasted.copied_at, 100);
+        assert_eq!(pasted.source_app.as_deref(), Some("Editor"));
+        assert_eq!(pasted.size_bytes, Some(content.len() as i64));
+        assert_eq!(pasted.preview.chars().count(), PREVIEW_CHARS);
+
+        s.upsert(NewItem { copied_at: 200, source_app: Some("Browser".into()), ..text(&content, "text") }).unwrap();
+        let mut items = s.list(None, "", 10).unwrap();
+        assert_eq!(items.len(), 1);
+        let copied = items.pop().unwrap();
+        assert_eq!(copied.id, first.id);
+        assert!(copied.pinned);
+        assert_eq!(copied.copied_at, 200);
+        assert_eq!(copied.source_app.as_deref(), Some("Browser"));
+        let upload = s.pending_uploads(&["text".into()]).unwrap().pop().unwrap();
+        assert_eq!(upload.created, 200);
+        assert_eq!(upload.source_app.as_deref(), Some("Browser"));
+    }
+
+    #[test]
+    fn migrates_copy_metadata_for_existing_history() {
+        let path = std::env::temp_dir().join(format!("cvp-legacy-{}.db", uuid::Uuid::new_v4()));
+        let s = Store::open(&path).unwrap();
+        s.upsert(NewItem { copied_at: 123, ..text("old item", "text") }).unwrap();
+        s.conn.lock().unwrap().execute_batch(
+            "ALTER TABLE items DROP COLUMN source_app; ALTER TABLE items DROP COLUMN copied_at;",
+        ).unwrap();
+        drop(s);
+
+        let s = Store::open(&path).unwrap();
+        let id = s.list(None, "", 10).unwrap()[0].id;
+        s.touch(id).unwrap();
+        let item = s.list(None, "", 10).unwrap().pop().unwrap();
+        assert_eq!(item.source_app, None);
+        assert_eq!(item.copied_at, 123);
+        assert_eq!(item.size_bytes, Some(8));
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reports_image_blob_size() {
+        let s = temp_store("image-size");
+        let path = std::env::temp_dir().join(format!("cvp-image-{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&path, [0; 128]).unwrap();
+        s.upsert(NewItem {
+            kind: "image",
+            category: "image",
+            content: "Image 10×10".into(),
+            blob: Some(path.to_string_lossy().into_owned()),
+            hash: "image-hash".into(),
+            copied_at: 123,
+            source_app: Some("Preview".into()),
+        }).unwrap();
+        let image = s.list(None, "", 10).unwrap().pop().unwrap();
+        assert_eq!(image.size_bytes, Some(128));
+        assert_eq!(image.source_app.as_deref(), Some("Preview"));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(s.list(None, "", 10).unwrap()[0].size_bytes, None);
     }
 
     #[test]
@@ -299,7 +418,7 @@ mod tests {
         let s = temp_store("uploads");
         s.upsert(text("a code", "code")).unwrap();
         s.upsert(text("a note", "text")).unwrap();
-        s.upsert(NewItem { kind: "file", category: "file", content: "/x".into(), blob: None, hash: "hf".into() }).unwrap();
+        s.upsert(NewItem { kind: "file", category: "file", content: "/x\n/y".into(), blob: None, hash: "hf".into(), copied_at: now_ms(), source_app: None }).unwrap();
 
         let cats = vec!["code".to_string()];
         let up = s.pending_uploads(&cats).unwrap();
@@ -310,8 +429,9 @@ mod tests {
         let note = s.list(Some("text"), "", 10).unwrap()[0].id;
         s.set_flag(note, "sync", true).unwrap();
         assert_eq!(s.pending_uploads(&cats).unwrap().len(), 2);
-        let file = s.list(Some("file"), "", 10).unwrap()[0].id;
-        s.set_flag(file, "sync", true).unwrap();
+        let file = s.list(Some("file"), "", 10).unwrap().pop().unwrap();
+        assert_eq!(file.file_count, Some(2));
+        s.set_flag(file.id, "sync", true).unwrap();
         assert_eq!(s.pending_uploads(&[]).unwrap().len(), 1);
 
         s.set_synced(up[0].id, 1).unwrap();
@@ -321,15 +441,17 @@ mod tests {
     #[test]
     fn remote_insert_dedups_and_deletes_become_tombstones() {
         let s = temp_store("remote");
-        let remote = Upload { id: 0, uuid: "u1".into(), kind: "text".into(), category: "text".into(), content: "hi".into(), blob: None, hash: "hh".into(), created: 1 };
+        let remote = Upload { id: 0, uuid: "u1".into(), kind: "text".into(), category: "text".into(), content: "hi".into(), blob: None, hash: "hh".into(), created: 1, source_app: Some("Editor".into()) };
         assert!(s.insert_remote(&remote).unwrap());
         assert!(!s.insert_remote(&remote).unwrap(), "same uuid is ignored");
         let same_hash = Upload { uuid: "u2".into(), ..remote };
         assert!(!s.insert_remote(&same_hash).unwrap(), "same content is ignored");
 
         // A pulled item is marked synced, so deleting it queues a tombstone.
-        let id = s.list(None, "", 10).unwrap()[0].id;
-        s.delete(id).unwrap();
+        let item = s.list(None, "", 10).unwrap().pop().unwrap();
+        assert_eq!(item.source_app.as_deref(), Some("Editor"));
+        assert_eq!(item.copied_at, 1);
+        s.delete(item.id).unwrap();
         assert_eq!(s.pending_deletes().unwrap(), vec!["u1".to_string()]);
 
         // An item that was never uploaded leaves nothing to propagate.
@@ -342,7 +464,7 @@ mod tests {
     #[test]
     fn remote_delete_removes_local_without_tombstone() {
         let s = temp_store("tomb");
-        let remote = Upload { id: 0, uuid: "u9".into(), kind: "text".into(), category: "text".into(), content: "bye".into(), blob: None, hash: "hb".into(), created: 1 };
+        let remote = Upload { id: 0, uuid: "u9".into(), kind: "text".into(), category: "text".into(), content: "bye".into(), blob: None, hash: "hb".into(), created: 1, source_app: None };
         s.insert_remote(&remote).unwrap();
         assert!(s.delete_by_uuid("u9").unwrap().is_some());
         assert!(s.delete_by_uuid("u9").unwrap().is_none());

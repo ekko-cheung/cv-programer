@@ -33,6 +33,8 @@ struct Remote {
     content: String,
     hash: String,
     created: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_app: Option<String>,
 }
 
 fn dberr(e: rusqlite::Error) -> String {
@@ -99,7 +101,7 @@ pub fn run(state: &AppState) -> Result<Report, String> {
             rep.skipped += 1;
             continue;
         }
-        let remote = Remote { uuid: u.uuid.clone(), deleted: false, kind: u.kind, category: u.category, content: u.content, hash: u.hash, created: u.created };
+        let remote = Remote { uuid: u.uuid.clone(), deleted: false, kind: u.kind, category: u.category, content: u.content, hash: u.hash, created: u.created, source_app: u.source_app };
         let body = serde_json::to_vec(&remote).map_err(|e| e.to_string())?;
         if let Some(etag) = put(&bucket, &item_key(&u.uuid), &body)? {
             store.set_seen(&u.uuid, &etag).map_err(dberr)?;
@@ -146,7 +148,7 @@ pub fn run(state: &AppState) -> Result<Report, String> {
                 }
                 if ok {
                     let category = if SYNC_CATEGORIES.contains(&remote.category.as_str()) { remote.category } else { "text".into() };
-                    let item = Upload { id: 0, uuid: uuid.to_string(), kind: remote.kind, category, content: remote.content, blob, hash: remote.hash, created: remote.created };
+                    let item = Upload { id: 0, uuid: uuid.to_string(), kind: remote.kind, category, content: remote.content, blob, hash: remote.hash, created: remote.created, source_app: remote.source_app };
                     if store.insert_remote(&item).map_err(dberr)? {
                         rep.downloaded += 1;
                     }

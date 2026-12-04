@@ -1,6 +1,6 @@
-use crate::{classify, store::NewItem, AppState};
+use crate::{AppState, classify, clipboard_metadata, store::{NewItem, now_ms}};
 use clipboard_rs::{
-    common::RustImage, Clipboard, ClipboardContext, ClipboardHandler, ClipboardWatcher,
+    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, ClipboardHandler, ClipboardWatcher,
     ClipboardWatcherContext, ContentFormat,
 };
 use sha2::{Digest, Sha256};
@@ -19,25 +19,34 @@ struct Handler {
 }
 
 impl Handler {
-    fn capture(&self) -> Option<NewItem> {
-        let state = self.app.state::<Arc<AppState>>();
+    fn read(&self) -> Option<ClipboardContent> {
         if self.ctx.has(ContentFormat::Files) {
-            let files = self.ctx.get_files().ok().filter(|f| !f.is_empty())?;
-            let content = files.join("\n");
-            let hash = hex(&Sha256::digest(format!("file:{content}")));
-            return Some(NewItem { kind: "file", category: classify::FILE, content, blob: None, hash });
+            return self.ctx.get_files().ok().filter(|files| !files.is_empty()).map(ClipboardContent::Files);
         }
         if self.ctx.has(ContentFormat::Text) {
-            let text = self.ctx.get_text().ok()?;
-            if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
-                return None;
-            }
-            let hash = hex(&Sha256::digest(format!("text:{text}")));
-            let category = classify::classify_text(&text);
-            return Some(NewItem { kind: "text", category, content: text, blob: None, hash });
+            return self.ctx.get_text().ok()
+                .filter(|text| !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES)
+                .map(ClipboardContent::Text);
         }
         if self.ctx.has(ContentFormat::Image) {
-            let img = self.ctx.get_image().ok()?;
+            return self.ctx.get_image().ok().map(ClipboardContent::Image);
+        }
+        None
+    }
+}
+
+fn capture(state: &AppState, data: ClipboardContent, copied_at: i64, source_app: Option<String>) -> Option<NewItem> {
+    let (kind, category, content, blob, hash) = match data {
+        ClipboardContent::Files(files) => {
+            let content = files.join("\n");
+            let hash = hex(&Sha256::digest(format!("file:{content}")));
+            ("file", classify::FILE, content, None, hash)
+        }
+        ClipboardContent::Text(text) => {
+            let hash = hex(&Sha256::digest(format!("text:{text}")));
+            ("text", classify::classify_text(&text), text, None, hash)
+        }
+        ClipboardContent::Image(img) => {
             let (w, h) = img.get_size();
             let png = img.to_png().ok()?;
             let bytes = png.get_bytes();
@@ -46,22 +55,31 @@ impl Handler {
             if !path.exists() {
                 fs::write(&path, bytes).ok()?;
             }
-            return Some(NewItem {
-                kind: "image",
-                category: classify::IMAGE,
-                content: format!("Image {w}×{h}"),
-                blob: Some(path.to_string_lossy().into_owned()),
-                hash,
-            });
+            ("image", classify::IMAGE, format!("Image {w}×{h}"), Some(path.to_string_lossy().into_owned()), hash)
         }
-        None
-    }
+        _ => return None,
+    };
+    Some(NewItem { kind, category, content, blob, hash, copied_at, source_app })
 }
 
 impl ClipboardHandler for Handler {
     fn on_clipboard_change(&mut self) {
-        let Some(item) = self.capture() else { return };
         let state = self.app.state::<Arc<AppState>>();
+        let is_history_paste = || {
+            // Match the clipboard change, so copying identical content in another app still counts.
+            let last_paste = state.last_paste_sequence.lock().unwrap();
+            last_paste.is_some() && *last_paste == clipboard_metadata::sequence()
+        };
+        if is_history_paste() {
+            return;
+        }
+        let copied_at = now_ms();
+        let source_app = clipboard_metadata::source_app();
+        let Some(data) = self.read() else { return };
+        if is_history_paste() {
+            return;
+        }
+        let Some(item) = capture(&state, data, copied_at, source_app) else { return };
         if let Err(e) = state.store.upsert(item) {
             eprintln!("store error: {e}");
             return;
