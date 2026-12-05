@@ -60,11 +60,13 @@ type desktop struct {
 	pollTimer, dirtyTimer *time.Timer
 	syncing, syncPending  bool
 	syncStatus            cloud.Status
+	updates               updates
 }
 
-func Run(iconPNG, trayPNG []byte, headless bool) error {
+func Run(iconPNG, trayPNG []byte, headless bool, version, updatePublicKey string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &desktop{ctx: ctx, cancel: cancel, headless: headless}
+	d.updates = newUpdates(version, updatePublicKey, headless)
 	defer cancel()
 
 	var dir string
@@ -177,6 +179,7 @@ func (d *desktop) start(loop *app.Application) error {
 		d.shortcutWarning = err.Error()
 	}
 	d.schedulePoll()
+	d.checkForUpdates(false)
 	return nil
 }
 
@@ -184,8 +187,11 @@ func (d *desktop) statusMenu() []app.MenuItem {
 	menu := []app.MenuItem{
 		{ID: "show", Title: "Show Clipboard", OnSelect: d.showPanel},
 		{ID: "settings", Title: "Settings…", OnSelect: d.showSettings},
-		{ID: "quit", Title: "Quit", OnSelect: d.quit},
 	}
+	if d.updates.available != nil {
+		menu = append(menu, app.MenuItem{ID: "update", Title: "Update available…", OnSelect: d.showSettings})
+	}
+	menu = append(menu, app.MenuItem{ID: "quit", Title: "Quit", OnSelect: d.quit})
 	if d.status != "" {
 		menu = append([]app.MenuItem{{ID: "status", Title: d.status, Disabled: true}}, menu...)
 	}
@@ -309,6 +315,7 @@ func (d *desktop) showPanel() {
 	if d.closing {
 		return
 	}
+	d.checkForUpdates(false)
 	if d.panelWindow != nil && !d.panelWindow.Closed() {
 		d.panelWindow.Show()
 		return
@@ -407,6 +414,7 @@ func (d *desktop) pinPanel(state *panel) {
 }
 
 func (d *desktop) showSettings() {
+	d.checkForUpdates(false)
 	if d.settingsWindow != nil && !d.settingsWindow.Closed() {
 		d.closePanel()
 		d.settingsWindow.Show()
@@ -420,7 +428,7 @@ func (d *desktop) showSettings() {
 		OnKey: form.recordKey, OnShortcut: form.recordKey,
 		CaptureMenuKeys: func() bool { return form.recording },
 		OnCloseRequest: func(allow func()) {
-			if !form.saving && !form.removingSecret {
+			if !form.saving && !form.removingSecret && !d.updates.installing {
 				allow()
 			}
 		},

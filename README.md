@@ -19,7 +19,21 @@ go tool viva package --target darwin --arch amd64 --format dmg
 go tool viva package --target windows --arch amd64 --format nsis
 ```
 
-GitHub Actions runs the Go and Viva checks on macOS Apple Silicon, macOS Intel, and Windows x64 for pushes and pull requests to `main`. Push a `vX.Y.Z` tag to build both macOS DMGs and the Windows NSIS installer and attach them to a draft release. Run the workflow manually to download the installers as workflow artifacts.
+GitHub Actions runs the Go and Viva checks on macOS Apple Silicon, macOS Intel, and Windows x64 for pushes and pull requests to `main`. Push a `vX.Y.Z` tag to build both macOS DMGs and ZIPs and the Windows NSIS installer and attach them to a draft release. Run the workflow manually to download the installers as workflow artifacts.
+
+## Software updates
+
+Install the first release with update support from GitHub Releases. From then on, the app checks for stable releases at startup. While it stays open, opening the clipboard panel or settings can trigger another check after 24 hours. In **Settings → Software updates**, you can turn off automatic checks, check manually, download a verified update and choose when to restart and install it. On macOS, run the installed app from a writable Applications folder.
+
+To enable the update feed for releases, generate an Ed25519 key pair once:
+
+```sh
+go tool viva update-keygen -private update.key -public update.pub
+```
+
+Keep the private key backed up securely. Set the GitHub Actions repository secret `VIVA_UPDATE_KEY` to the contents of `update.key` and the repository variable `VIVA_UPDATE_PUBLIC_KEY` to the contents of `update.pub`. Tagged builds embed the public key. The workflow signs and verifies the feed, then attaches `latest.json` and `latest.json.sig` to the draft alongside the packages. Publish the draft as the latest stable release to make it available in the app. Keep using the same key for later releases so installed copies can verify them.
+
+Releases built without the update key settings still support manual installation. The macOS updater ZIPs use an ad hoc bundle signature. This workflow does not use Apple Developer ID signing or notarization.
 
 ## Use the clipboard panel
 

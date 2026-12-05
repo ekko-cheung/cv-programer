@@ -2,6 +2,8 @@
 /build/
 /cv-programer
 /cv-programer.exe
+/release_build.go
+/update.key
 .env
 .env.*
 !.env.example

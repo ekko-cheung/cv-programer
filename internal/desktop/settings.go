@@ -54,10 +54,19 @@ func (p *settingsPage) reset(settings history.Settings) {
 }
 
 func (p *settingsPage) view(c ui.C) {
+	if p.desktop.updates.installing {
+		ui.Column(c).Fill().Pad(20).Gap(12).Children(func() {
+			ui.Text(c, "Software updates").FontSize(22).Bold()
+			ui.Text(c, p.desktop.updates.message)
+		})
+		return
+	}
 	ui.Column(c).Fill().Pad(20).Gap(12).Children(func() {
 		ui.Text(c, "Settings").FontSize(22).Bold()
 		ui.Scroll(c).Grow(1).FillWidth().Scrollbars().Children(func() {
 			ui.Column(c).FillWidth().PadRight(8).Gap(14).Children(func() {
+				p.softwareUpdates(c)
+				ui.Divider(c)
 				p.general(c)
 				ui.Divider(c)
 				p.appearance(c)
@@ -274,6 +283,7 @@ func (p *settingsPage) recordKey(event gfx.KeyEvent) gfx.EventResult {
 func (p *settingsPage) dirty() bool {
 	saved := p.desktop.settings
 	if p.secret != "" || p.form.Hotkey != saved.Hotkey || p.historySize != strconv.Itoa(saved.MaxItems) ||
+		p.form.DisableAutoUpdateCheck != saved.DisableAutoUpdateCheck ||
 		p.form.S3 != saved.S3 || p.form.Sync.Enabled != saved.Sync.Enabled ||
 		p.form.Sync.IntervalSecs != saved.Sync.IntervalSecs || p.maxBlob != strconv.Itoa(saved.Sync.MaxBlobMB) ||
 		p.form.Appearance != saved.Appearance || int(p.opacity.Value) != saved.Appearance.GlassOpacity {

@@ -26,18 +26,22 @@ jobs:
           - os: macos-15
             target: darwin
             arch: arm64
-            format: dmg
-            artifact: "*.dmg"
+            format: dmg,zip
+            artifact: |
+              build/*.dmg
+              build/*-darwin-*.zip
           - os: macos-15-intel
             target: darwin
             arch: amd64
-            format: dmg
-            artifact: "*.dmg"
+            format: dmg,zip
+            artifact: |
+              build/*.dmg
+              build/*-darwin-*.zip
           - os: windows-2025
             target: windows
             arch: amd64
             format: nsis
-            artifact: "*-setup.exe"
+            artifact: build/*-setup.exe
     runs-on: ${{ matrix.os }}
     env:
       # Go 1.26 is the last series that supports the macOS 12 deployment target.
@@ -78,6 +82,8 @@ jobs:
           expect exists "Turn off always on top" within 5000
           click Settings
           expect text "Settings" within 5000
+          expect text "Software updates" within 5000
+          expect state "Check for updates" disabled
           expect named
           expect layout clean
           quit
@@ -87,19 +93,26 @@ jobs:
             exit 1
           fi
 
-      - name: Use the release tag as the package version
+      - name: Set the release version and updater public key
         if: github.ref_type == 'tag'
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          UPDATE_PUBLIC_KEY: ${{ vars.VIVA_UPDATE_PUBLIC_KEY }}
         run: |
           version="${RELEASE_TAG#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "Expected a tag in the form vX.Y.Z"
             exit 1
           fi
           awk -v version="$version" '/^version = / { print "version = \"" version "\""; next } { print }' viva.toml > viva-release.toml
           mv viva-release.toml viva.toml
+          if [[ -n "$UPDATE_PUBLIC_KEY" && ! "$UPDATE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+            echo "VIVA_UPDATE_PUBLIC_KEY must be a base64 Ed25519 public key."
+            exit 1
+          fi
+          printf 'package main\n\nfunc init() {\n\tbuildVersion = "%s"\n\tupdatePublicKey = "%s"\n}\n' \
+            "$version" "$UPDATE_PUBLIC_KEY" > release_build.go
 
       - name: Set up NSIS
         if: runner.os == 'Windows' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
@@ -118,14 +131,23 @@ jobs:
 
       - name: Package the application
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        run: go tool viva package --target ${{ matrix.target }} --arch ${{ matrix.arch }} --format ${{ matrix.format }}
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.VIVA_UPDATE_PUBLIC_KEY }}
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == "macOS" && "$GITHUB_REF_TYPE" == "tag" && -n "$UPDATE_PUBLIC_KEY" ]]; then
+            # Viva verifies the entire .app bundle before swapping it in.
+            args+=(--sign-identity -)
+          fi
+          go tool viva package --target ${{ matrix.target }} --arch ${{ matrix.arch }} --format ${{ matrix.format }} "${args[@]}"
 
       - name: Upload the installer
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: cv-programer-${{ matrix.target }}-${{ matrix.arch }}
-          path: build/${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
           if-no-files-found: error
 
   draft-release:
@@ -136,11 +158,49 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: go.sum
+
       - uses: actions/download-artifact@v8
         with:
           pattern: cv-programer-*
           merge-multiple: true
           path: release-files
+
+      - name: Sign the update feed
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          UPDATE_PUBLIC_KEY: ${{ vars.VIVA_UPDATE_PUBLIC_KEY }}
+          VIVA_UPDATE_KEY: ${{ secrets.VIVA_UPDATE_KEY }}
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: |
+          if [[ -z "$UPDATE_PUBLIC_KEY" && -z "$VIVA_UPDATE_KEY" ]]; then
+            echo "::warning::Update signing is unconfigured. This release will have installers only."
+            exit 0
+          fi
+          if [[ -z "$UPDATE_PUBLIC_KEY" || -z "$VIVA_UPDATE_KEY" ]]; then
+            echo "Configure both VIVA_UPDATE_PUBLIC_KEY and VIVA_UPDATE_KEY."
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          for suffix in darwin-arm64.zip darwin-amd64.zip windows-amd64-setup.exe; do
+            test -s "release-files/cv-programer-$version-$suffix"
+          done
+          release="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"
+          go tool viva feed -dir release-files -version "$version" \
+            -base-url "$release/download/$RELEASE_TAG" -notes "$release/tag/$RELEASE_TAG"
+          # Verify with the public key embedded in the binaries before uploading.
+          { printf '302a300506032b6570032100' | xxd -r -p; printf '%s' "$UPDATE_PUBLIC_KEY" | base64 --decode; } > "$RUNNER_TEMP/update-public.der"
+          base64 --decode < release-files/latest.json.sig > "$RUNNER_TEMP/update-signature.bin"
+          openssl pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/update-public.der" \
+            -rawin -in release-files/latest.json -sigfile "$RUNNER_TEMP/update-signature.bin"
 
       - name: Upload installers to a draft release
         env:

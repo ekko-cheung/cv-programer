@@ -187,7 +187,11 @@ func (d *desktop) saveSettings(form *settingsPage, updated history.Settings, sec
 			d.stopShortcut = candidate
 		}
 		d.shortcut, d.shortcutWarning = shortcut, ""
+		enableUpdateCheck := d.settings.DisableAutoUpdateCheck && !updated.DisableAutoUpdateCheck
 		d.settings = updated
+		if enableUpdateCheck {
+			d.checkForUpdates(false)
+		}
 		if secret != "" {
 			form.hasSecret = true
 		}

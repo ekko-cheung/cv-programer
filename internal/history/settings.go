@@ -37,11 +37,12 @@ type Appearance struct {
 }
 
 type Settings struct {
-	Hotkey     string     `json:"hotkey"`
-	MaxItems   int        `json:"max_items"`
-	S3         S3Config   `json:"s3"`
-	Sync       SyncConfig `json:"sync"`
-	Appearance Appearance `json:"appearance"`
+	DisableAutoUpdateCheck bool       `json:"disable_auto_update_check,omitempty"`
+	Hotkey                 string     `json:"hotkey"`
+	MaxItems               int        `json:"max_items"`
+	S3                     S3Config   `json:"s3"`
+	Sync                   SyncConfig `json:"sync"`
+	Appearance             Appearance `json:"appearance"`
 }
 
 func DefaultHotkey() string {
