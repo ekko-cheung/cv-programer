@@ -25,8 +25,8 @@ GitHub Actions runs the Go and Viva checks on macOS Apple Silicon, macOS Intel, 
 
 - On macOS, choose **Show Clipboard** from the menu bar or press **Cmd+Shift+V**.
 - On Windows, left-click the tray icon or press **Ctrl+Shift+V**.
-- Search the history or use Tab and Shift+Tab to move through categories. Use the arrow keys to select, Enter to paste, and Escape to close. Cmd/Ctrl+P pins the selected history item, and Cmd/Ctrl+1 through 9 paste from the first nine results.
-- **Pin window** keeps the panel open when it loses focus. Pinning a history item keeps it when older history is pruned.
+- Start typing to search. Use Cmd/Ctrl+F to return to search and Tab or Shift+Tab to change categories. Up and Down select a result. Right or Space previews the focused result, F2 opens a preview from search, Enter pastes, and Delete removes the focused item. Escape closes the preview or panel. Cmd/Ctrl+P pins the selected item, and Cmd/Ctrl+1 through 9 paste from the first nine results.
+- **Keep window on top** keeps the panel visible when it loses focus. Pinning a history item keeps it when older history is pruned.
 
 On macOS, allow CV Programer under **System Settings → Privacy & Security → Accessibility** to enable automatic paste. If automatic paste is unavailable, the selected item is still on the system clipboard.
 

@@ -71,11 +71,11 @@ jobs:
           mkdir -p build/ci
           go build -tags vivahead -o build/ci/cv-programer-headless.exe .
           build/ci/cv-programer-headless.exe <<'COMMANDS' | tee build/ci/headless.log
-          expect text "Nothing here yet. Copy something to get started." within 5000
+          expect text "Nothing here yet" within 5000
           expect named
           expect layout clean
-          click "Pin window"
-          expect text "Unpin window" within 5000
+          click "Keep window on top"
+          expect exists "Turn off always on top" within 5000
           click Settings
           expect text "Settings" within 5000
           expect named

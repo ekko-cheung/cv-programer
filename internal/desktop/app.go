@@ -231,7 +231,7 @@ func (d *desktop) startClipboard() error {
 				if !changed {
 					continue
 				}
-				err := d.store.Capture(content, at, source)
+				err := d.store.CaptureFrom(content, at, source)
 				d.loop.Post(func() {
 					if d.closing {
 						return

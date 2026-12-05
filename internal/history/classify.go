@@ -7,14 +7,16 @@ import (
 )
 
 var (
-	urlPattern   = regexp.MustCompile(`^(https?|ftp)://\S+$`)
+	urlPattern   = regexp.MustCompile(`^(https?|ftp|ssh|git)://\S+$`)
+	gitAddress   = regexp.MustCompile(`^git@(?:[[:alnum:]_.-]+|\[[[:xdigit:]:]+\]):[^\s:]+$`)
+	terminalLine = regexp.MustCompile(`(?m)^[ \t]*(?:go: (?:downloading|finding|extracting|updates to|module|build|test|cannot|no required module)\b|(?:npm (?:ERR!|WARN|notice)|remote: (?:Enumerating|Counting|Compressing)|Receiving objects:|Resolving deltas:)|(?:\$ |PS [^\r\n>]*>\s*)(?:go|git|npm|pnpm|yarn|cargo|python[23]?|pip[23]?|docker|kubectl|cd|ls)\b)`)
 	codeKeywords = regexp.MustCompile(`\b(fn|let|const|var|def|class|import|from|return|function|public|private|struct|impl|interface|SELECT|INSERT|UPDATE|#include|package|async|await)\b`)
 )
 
 func ClassifyText(content string) string {
 	text := strings.TrimSpace(content)
-	if urlPattern.MatchString(text) {
-		return "link"
+	if category := specialTextCategory(text); category != "" {
+		return category
 	}
 	if len(text) < 8 {
 		return "text"
@@ -57,3 +59,16 @@ func ClassifyText(content string) string {
 	}
 	return "text"
 }
+
+func specialTextCategory(text string) string {
+	if urlPattern.MatchString(text) || gitAddress.MatchString(text) {
+		return "link"
+	}
+	if IsTerminalOutput(text) {
+		return "code"
+	}
+	return ""
+}
+
+// IsTerminalOutput identifies recognizable command prompts and tool output.
+func IsTerminalOutput(text string) bool { return terminalLine.MatchString(text) }

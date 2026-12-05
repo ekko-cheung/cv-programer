@@ -2,12 +2,16 @@
 
 package native
 
-import "github.com/vivaui/viva/app"
+import (
+	"github.com/vivaui/viva/app"
+
+	"github.com/ekko-cheung/cv-programer/internal/history"
+)
 
 func DataRoot() (string, error)                              { return "", app.ErrUnsupported }
 func Setup()                                                 {}
 func ClipboardSequence() uint64                              { return 0 }
-func ClipboardSource() string                                { return "" }
+func ClipboardSource() history.Source                        { return history.Source{} }
 func WatchClipboard(<-chan struct{}, func()) (func(), error) { return nil, app.ErrUnsupported }
 func ForegroundTarget() Target                               { return Target{} }
 func ActivateTarget(Target) bool                             { return false }

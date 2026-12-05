@@ -33,15 +33,19 @@ type Store struct {
 type Item struct {
 	ID                            int64
 	Kind, Category, Preview, Blob string
-	CopiedAt                      int64
-	SourceApp                     string
+	CopiedAt, ActivityAt          int64
+	SourceApp, SourcePath         string
 	SizeBytes, FileCount          sql.NullInt64
-	Pinned, Sync                  bool
+	Pinned, Sync, Synced          bool
 }
 
 type Content struct {
 	Kind, Text string
 	PNG        []byte
+}
+
+type Source struct {
+	Name, Path string
 }
 
 type Upload struct {
@@ -106,7 +110,7 @@ func (s *Store) migrate() error {
 			category TEXT NOT NULL, preview TEXT NOT NULL, content TEXT NOT NULL,
 			blob TEXT, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL,
 			pinned INTEGER NOT NULL DEFAULT 0, sync INTEGER NOT NULL DEFAULT 0,
-			synced INTEGER NOT NULL DEFAULT 0, source_app TEXT, copied_at INTEGER
+			synced INTEGER NOT NULL DEFAULT 0, source_app TEXT, copied_at INTEGER, source_path TEXT
 		);
 		CREATE INDEX IF NOT EXISTS idx_items_created ON items(created DESC);
 		CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -120,6 +124,7 @@ func (s *Store) migrate() error {
 		{"synced", "ALTER TABLE items ADD COLUMN synced INTEGER NOT NULL DEFAULT 0"},
 		{"source_app", "ALTER TABLE items ADD COLUMN source_app TEXT"},
 		{"copied_at", "ALTER TABLE items ADD COLUMN copied_at INTEGER; UPDATE items SET copied_at=created"},
+		{"source_path", "ALTER TABLE items ADD COLUMN source_path TEXT"},
 	} {
 		var exists bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name=?)", column.name).Scan(&exists); err != nil {
@@ -131,7 +136,51 @@ func (s *Store) migrate() error {
 			}
 		}
 	}
+	if err := migrateTextCategories(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func migrateTextCategories(tx *sql.Tx) error {
+	const key = "terminal_and_git_categories"
+	var done bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM kv WHERE key=?)", key).Scan(&done); err != nil || done {
+		return err
+	}
+	rows, err := tx.Query("SELECT id,content FROM items WHERE kind='text' AND category='text'")
+	if err != nil {
+		return err
+	}
+	type update struct {
+		id       int64
+		category string
+	}
+	var updates []update
+	for rows.Next() {
+		var id int64
+		var content string
+		if err := rows.Scan(&id, &content); err != nil {
+			rows.Close()
+			return err
+		}
+		if category := specialTextCategory(strings.TrimSpace(content)); category != "" {
+			updates = append(updates, update{id, category})
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, next := range updates {
+		if _, err := tx.Exec("UPDATE items SET category=? WHERE id=?", next.category, next.id); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("INSERT INTO kv(key,value) VALUES(?, '1')", key)
+	return err
 }
 
 func preview(text string) string {
@@ -146,6 +195,10 @@ func preview(text string) string {
 }
 
 func (s *Store) Capture(content Content, copiedAt time.Time, source string) error {
+	return s.CaptureFrom(content, copiedAt, Source{Name: source})
+}
+
+func (s *Store) CaptureFrom(content Content, copiedAt time.Time, source Source) error {
 	kind, text := content.Kind, content.Text
 	category := kind
 	var hash [32]byte
@@ -167,7 +220,7 @@ func (s *Store) Capture(content Content, copiedAt time.Time, source string) erro
 	}
 	item := Upload{
 		UUID: uuid.NewString(), Kind: kind, Category: category, Content: text,
-		Hash: hex.EncodeToString(hash[:]), Created: copiedAt.UnixMilli(), SourceApp: source,
+		Hash: hex.EncodeToString(hash[:]), Created: copiedAt.UnixMilli(), SourceApp: source.Name,
 	}
 	s.files.Lock()
 	defer s.files.Unlock()
@@ -176,15 +229,13 @@ func (s *Store) Capture(content Content, copiedAt time.Time, source string) erro
 		return err
 	}
 	_, err = s.db.Exec(`
-		INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app)
-		VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?, ''))
+		INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,source_path)
+		VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?, ''))
 		ON CONFLICT(hash) DO UPDATE SET created=MAX(items.created,excluded.created),
-			copied_at=excluded.copied_at, source_app=excluded.source_app
-	`, item.UUID, kind, category, preview(text), text, blob, item.Hash, item.Created, item.Created, source)
+			copied_at=excluded.copied_at, source_app=excluded.source_app, source_path=excluded.source_path
+	`, item.UUID, kind, category, preview(text), text, blob, item.Hash, item.Created, item.Created, source.Name, source.Path)
 	return err
 }
-
-var likeEscaper = strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
 
 func (s *Store) Snapshot(filter Filter) (Snapshot, error) {
 	snapshot := Snapshot{Counts: make(map[string]int)}
@@ -194,13 +245,20 @@ func (s *Store) Snapshot(filter Filter) (Snapshot, error) {
 	}
 	defer tx.Rollback()
 	rows, err := tx.Query(`
-		SELECT id,kind,category,preview,COALESCE(blob,''),hash,COALESCE(copied_at,created),COALESCE(source_app,''),
+		WITH matches AS (
+			SELECT *, CASE WHEN ?1='' THEN 1 ELSE instr(lower(content),lower(?1)) END AS match_at
+			FROM items WHERE (?2 IN ('','all') OR category=?2)
+		)
+		SELECT id,kind,category,
+			CASE WHEN kind='image' OR match_at <= 1 THEN preview
+				ELSE (CASE WHEN match_at > 25 THEN '…' ELSE '' END) ||
+					substr(content, max(1,match_at-24), min(300, max(96,length(?1)+24))) END,
+			COALESCE(blob,''),hash,COALESCE(copied_at,created),created,COALESCE(source_app,''),COALESCE(source_path,''),
 			CASE WHEN kind='text' THEN length(CAST(content AS BLOB)) END,
 			CASE WHEN kind='file' THEN length(content)-length(replace(content,char(10),''))+1 END,
-			pinned,sync FROM items
-		WHERE (? IN ('','all') OR category=?) AND content LIKE ? ESCAPE '\'
-		ORDER BY pinned DESC,created DESC,id DESC LIMIT 300
-	`, filter.Category, filter.Category, "%"+likeEscaper.Replace(filter.Query)+"%")
+			pinned,sync,synced FROM matches WHERE match_at > 0
+		ORDER BY pinned DESC,created DESC,id DESC
+	`, filter.Query, filter.Category)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -208,7 +266,8 @@ func (s *Store) Snapshot(filter Filter) (Snapshot, error) {
 		var item Item
 		var hash string
 		if err := rows.Scan(&item.ID, &item.Kind, &item.Category, &item.Preview, &item.Blob, &hash,
-			&item.CopiedAt, &item.SourceApp, &item.SizeBytes, &item.FileCount, &item.Pinned, &item.Sync); err != nil {
+			&item.CopiedAt, &item.ActivityAt, &item.SourceApp, &item.SourcePath, &item.SizeBytes, &item.FileCount,
+			&item.Pinned, &item.Sync, &item.Synced); err != nil {
 			rows.Close()
 			return Snapshot{}, err
 		}
@@ -422,6 +481,11 @@ func (s *Store) InsertRemote(item Upload, pngData []byte) (bool, error) {
 	blob, err := s.prepareBlob(item, pngData)
 	if err != nil {
 		return false, err
+	}
+	if item.Kind == "text" && item.Category == "text" {
+		if category := specialTextCategory(strings.TrimSpace(item.Content)); category != "" {
+			item.Category = category
+		}
 	}
 	_, err = s.db.Exec(`
 		INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,sync,synced)

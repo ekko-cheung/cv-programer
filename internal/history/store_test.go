@@ -3,10 +3,12 @@ package history
 import (
 	"bytes"
 	"database/sql"
+	"fmt"
 	"image"
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,6 +41,8 @@ func TestLegacyDatabase(t *testing.T) {
 			hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
 			sync INTEGER NOT NULL DEFAULT 0);
 		INSERT INTO items VALUES(19,'old-uuid','text','text','Legacy','Legacy',NULL,'old-hash',1234,1,1);
+		INSERT INTO items VALUES(20,'old-log','text','text','go: downloading example.org/test v1.0.0','go: downloading example.org/test v1.0.0',NULL,'log-hash',1233,0,0);
+		INSERT INTO items VALUES(21,'old-link','text','text','git@github.com:team/repo.git','git@github.com:team/repo.git',NULL,'link-hash',1232,0,0);
 		CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 		INSERT INTO kv VALUES('settings','{"max_items":555,"appearance":{"font_ui":"Inter"},"sync":{"enabled":true}}');
 		CREATE TABLE pending_deletes(uuid TEXT PRIMARY KEY);
@@ -54,8 +58,9 @@ func TestLegacyDatabase(t *testing.T) {
 
 	snapshot, err := store.Snapshot(Filter{})
 	check(t, err)
-	if len(snapshot.Items) != 1 || snapshot.Items[0].ID != 19 || snapshot.Items[0].CopiedAt != 1234 ||
-		!snapshot.Items[0].Pinned || !snapshot.Items[0].Sync {
+	if len(snapshot.Items) != 3 || snapshot.Items[0].ID != 19 || snapshot.Items[0].CopiedAt != 1234 ||
+		!snapshot.Items[0].Pinned || !snapshot.Items[0].Sync ||
+		snapshot.Items[1].Category != "code" || snapshot.Items[2].Category != "link" {
 		t.Fatalf("history after migration: %+v", snapshot)
 	}
 	settings, err := store.Settings()
@@ -77,7 +82,8 @@ func TestCaptureSearchPasteAndRecopy(t *testing.T) {
 	store := openTestStore(t)
 	at := time.UnixMilli(3000)
 	entry := Content{Kind: "text", Text: "复制 100% _ \\"}
-	check(t, store.Capture(entry, at, "Editor"))
+	source := Source{Name: "Editor", Path: filepath.Join(t.TempDir(), "editor")}
+	check(t, store.CaptureFrom(entry, at, source))
 	check(t, store.Capture(Content{Kind: "text", Text: "Something else"}, at, "Browser"))
 	query := Filter{Category: "text", Query: "% _ \\"}
 	data, err := store.Snapshot(query)
@@ -86,7 +92,7 @@ func TestCaptureSearchPasteAndRecopy(t *testing.T) {
 		t.Fatalf("literal filter result: %+v", data)
 	}
 	item := data.Items[0]
-	if item.SourceApp != "Editor" || item.SizeBytes.Int64 != int64(len(entry.Text)) {
+	if item.SourceApp != source.Name || item.SourcePath != source.Path || item.SizeBytes.Int64 != int64(len(entry.Text)) {
 		t.Fatalf("metadata: %+v", item)
 	}
 	check(t, store.Touch(item.ID))
@@ -99,8 +105,34 @@ func TestCaptureSearchPasteAndRecopy(t *testing.T) {
 	data, err = store.Snapshot(query)
 	check(t, err)
 	if len(data.Items) != 1 || data.Items[0].ID != item.ID ||
-		data.Items[0].CopiedAt != 4000 || data.Items[0].SourceApp != "Another editor" {
+		data.Items[0].CopiedAt != 4000 || data.Items[0].SourceApp != "Another editor" || data.Items[0].SourcePath != "" {
 		t.Fatalf("recopied entry: %+v", data.Items)
+	}
+}
+
+func TestSnapshotLongHistoryAndMatchBeyondPreview(t *testing.T) {
+	store := openTestStore(t)
+	at := time.Now()
+	for i := range 355 {
+		check(t, store.Capture(Content{Kind: "text", Text: fmt.Sprintf("Clipboard entry %d", i)}, at.Add(time.Duration(i)*time.Second), ""))
+	}
+	long := strings.Repeat("旧内容 ", 100) + "Needle %_"
+	check(t, store.Capture(Content{Kind: "text", Text: long}, at, ""))
+	all, err := store.Snapshot(Filter{})
+	check(t, err)
+	if len(all.Items) != 356 || all.Counts["all"] != 356 {
+		t.Fatalf("long history has %d visible records and %d counted", len(all.Items), all.Counts["all"])
+	}
+	filtered, err := store.Snapshot(Filter{Query: "needle %_"})
+	check(t, err)
+	if len(filtered.Items) != 1 || !strings.HasPrefix(filtered.Items[0].Preview, "…") ||
+		!strings.Contains(filtered.Items[0].Preview, "Needle %_") {
+		t.Fatalf("search did not provide the matching excerpt: %+v", filtered.Items)
+	}
+	content, err := store.Content(filtered.Items[0].ID)
+	check(t, err)
+	if content.Text != long {
+		t.Fatal("search excerpt changed the stored content")
 	}
 }
 
@@ -184,6 +216,11 @@ func TestUploadSelectionAndDeletion(t *testing.T) {
 func TestClassifyText(t *testing.T) {
 	for _, example := range []struct{ text, want string }{
 		{"https://example.com/a?b=1", "link"},
+		{"git@github.com:team/repo.git", "link"},
+		{"ssh://git@example.com/team/repo.git", "link"},
+		{"go: downloading golang.org/x/sys v1.2.3\ngo: downloading golang.org/x/net v1.2.3", "code"},
+		{"$ git status\nOn branch main", "code"},
+		{"Email git@example.com for help", "text"},
 		{"fn main() {\n    let x = 1;\n    println!(\"{}\", x);\n}", "code"},
 		{"const a = (b) => { return b; };", "code"},
 		{"Meeting moved to 3pm tomorrow, bring the notes.", "text"},

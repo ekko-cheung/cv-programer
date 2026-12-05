@@ -1,7 +1,7 @@
 [app]
 name = "CV Programer"
 id = "com.cvprogramer.app"
-version = "0.1.6"
+version = "0.1.7"
 executable = "cv-programer"
 package = "."
 icon = "assets/icon.png"

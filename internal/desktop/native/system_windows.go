@@ -49,28 +49,29 @@ func windowPID(window uintptr) uint32 {
 	return pid
 }
 
-func ClipboardSource() string {
+func ClipboardSource() history.Source {
 	owner, _, _ := getClipboardOwner.Call()
 	if owner == 0 {
 		owner, _, _ = getForegroundWindow.Call()
 	}
 	pid := windowPID(owner)
 	if pid == 0 {
-		return ""
+		return history.Source{}
 	}
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return ""
+		return history.Source{}
 	}
 	defer windows.CloseHandle(process)
 
 	var path [32768]uint16
 	size := uint32(len(path))
 	if windows.QueryFullProcessImageName(process, 0, &path[0], &size) != nil {
-		return ""
+		return history.Source{}
 	}
-	name := filepath.Base(windows.UTF16ToString(path[:size]))
-	return strings.TrimSuffix(name, filepath.Ext(name))
+	fullPath := windows.UTF16ToString(path[:size])
+	name := filepath.Base(fullPath)
+	return history.Source{Name: strings.TrimSuffix(name, filepath.Ext(name)), Path: fullPath}
 }
 
 func WatchClipboard(_ <-chan struct{}, wake func()) (func(), error) {

@@ -34,14 +34,15 @@ func (c *clipboard) prime() {
 	c.mu.Unlock()
 }
 
-func (c *clipboard) readChange() (history.Content, time.Time, string, bool) {
+func (c *clipboard) readChange() (history.Content, time.Time, history.Source, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sequence := native.ClipboardSequence()
 	if sequence == 0 || sequence == c.seen {
-		return history.Content{}, time.Time{}, "", false
+		return history.Content{}, time.Time{}, history.Source{}, false
 	}
-	copiedAt, source := time.Now(), native.ClipboardSource()
+	copiedAt := time.Now()
+	source := native.ClipboardSource()
 	var content history.Content
 	if paths, err := app.ClipboardFiles(); err == nil && len(paths) > 0 {
 		content = history.Content{Kind: "file", Text: strings.Join(paths, "\n")}
@@ -53,7 +54,7 @@ func (c *clipboard) readChange() (history.Content, time.Time, string, bool) {
 		content = history.Content{Kind: "image", PNG: image}
 	}
 	if native.ClipboardSequence() != sequence {
-		return history.Content{}, time.Time{}, "", false
+		return history.Content{}, time.Time{}, history.Source{}, false
 	}
 	c.seen = sequence
 	return content, copiedAt, source, content.Kind != ""

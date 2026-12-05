@@ -21,11 +21,14 @@ static uint64_t cv_clipboard_sequence(void) {
 	}
 }
 
-static char *cv_clipboard_source(void) {
+static void cv_clipboard_source(char **name, char **path) {
 	@autoreleasepool {
 		NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
-		const char *name = [[app localizedName] UTF8String];
-		return name == NULL ? NULL : strdup(name);
+		const char *localizedName = [[app localizedName] UTF8String];
+		NSURL *url = app.bundleURL ?: app.executableURL;
+		const char *appPath = [[url path] fileSystemRepresentation];
+		*name = localizedName == NULL ? NULL : strdup(localizedName);
+		*path = appPath == NULL ? NULL : strdup(appPath);
 	}
 }
 
@@ -86,10 +89,12 @@ func Setup() { C.cv_accessory() }
 
 func ClipboardSequence() uint64 { return uint64(C.cv_clipboard_sequence()) }
 
-func ClipboardSource() string {
-	name := C.cv_clipboard_source()
+func ClipboardSource() history.Source {
+	var name, path *C.char
+	C.cv_clipboard_source(&name, &path)
 	defer C.free(unsafe.Pointer(name))
-	return C.GoString(name)
+	defer C.free(unsafe.Pointer(path))
+	return history.Source{Name: C.GoString(name), Path: C.GoString(path)}
 }
 
 func WatchClipboard(done <-chan struct{}, wake func()) (func(), error) {
