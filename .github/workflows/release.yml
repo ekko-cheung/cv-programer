@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: rust-desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   desktop:
     strategy:
@@ -100,7 +104,7 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-  draft-release:
+  publish-release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: desktop
     runs-on: ubuntu-latest
@@ -122,7 +126,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASES_URL: ${{ github.server_url }}/${{ github.repository }}/releases
         run: python3 .github/scripts/sign-update-feed.py release-assets
-      - name: Upload installers to a draft release
+      - name: Upload installers and publish the checked release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -131,5 +135,6 @@ jobs:
             [[ "$draft" == "true" ]] || { echo "This release is already published."; exit 1; }
             gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" release-assets/* --draft --verify-tag --title "CV Programer $RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
+            gh release create "$RELEASE_TAG" release-assets/* --draft --verify-tag --title "CV Programer $RELEASE_TAG" --generate-notes --repo "$GITHUB_REPOSITORY"
           fi
+          gh release edit "$RELEASE_TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"

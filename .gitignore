@@ -6,10 +6,5 @@
 .env.*
 !.env.example
 
-# Local output from older versions.
+# Local archives from older releases.
 /build/
-/.svelte-kit/
-/package/
-/src-tauri/target/
-/src-tauri/gen/
-node_modules/
