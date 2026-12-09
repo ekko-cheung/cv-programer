@@ -16,14 +16,21 @@ pub fn source_app() -> Option<String> {
         Foundation::CloseHandle,
         System::{
             DataExchange::GetClipboardOwner,
-            Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
         },
         UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
     };
 
     // Some clipboard writers don't supply an owner window.
     let owner = unsafe { GetClipboardOwner() };
-    let window = if owner.is_null() { unsafe { GetForegroundWindow() } } else { owner };
+    let window = if owner.is_null() {
+        unsafe { GetForegroundWindow() }
+    } else {
+        owner
+    };
     if window.is_null() {
         return None;
     }
@@ -38,7 +45,8 @@ pub fn source_app() -> Option<String> {
     let mut path = vec![0u16; 32_768];
     let mut len = path.len() as u32;
     let found = unsafe {
-        let found = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len);
+        let found =
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len);
         CloseHandle(process);
         found
     };
@@ -52,7 +60,9 @@ pub fn source_app() -> Option<String> {
 #[cfg(target_os = "macos")]
 pub fn sequence() -> Option<u64> {
     use objc2_app_kit::NSPasteboard;
-    Some(objc2::rc::autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount() as u64))
+    Some(objc2::rc::autoreleasepool(|_| {
+        NSPasteboard::generalPasteboard().changeCount() as u64
+    }))
 }
 
 #[cfg(target_os = "windows")]

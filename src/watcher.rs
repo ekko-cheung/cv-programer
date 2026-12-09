@@ -1,11 +1,16 @@
-use crate::{AppState, classify, clipboard_metadata, store::{NewItem, now_ms}};
+use crate::app::{Event, Events};
+use crate::{
+    AppState, classify, clipboard_metadata,
+    store::{NewItem, now_ms},
+};
 use clipboard_rs::{
-    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, ClipboardHandler, ClipboardWatcher,
-    ClipboardWatcherContext, ContentFormat,
+    Clipboard, ClipboardContent, ClipboardContext, ClipboardHandler, ClipboardWatcher,
+    ClipboardWatcherContext, ContentFormat, common::RustImage,
 };
 use sha2::{Digest, Sha256};
-use std::{fs, sync::Arc, time::Duration};
-use tauri::{AppHandle, Emitter, Manager};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 const MAX_TEXT_BYTES: usize = 1 << 20;
 
@@ -14,17 +19,26 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 struct Handler {
-    app: AppHandle,
+    state: Arc<AppState>,
+    events: Events,
     ctx: ClipboardContext,
 }
 
 impl Handler {
     fn read(&self) -> Option<ClipboardContent> {
         if self.ctx.has(ContentFormat::Files) {
-            return self.ctx.get_files().ok().filter(|files| !files.is_empty()).map(ClipboardContent::Files);
+            return self
+                .ctx
+                .get_files()
+                .ok()
+                .filter(|files| !files.is_empty())
+                .map(ClipboardContent::Files);
         }
         if self.ctx.has(ContentFormat::Text) {
-            return self.ctx.get_text().ok()
+            return self
+                .ctx
+                .get_text()
+                .ok()
                 .filter(|text| !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES)
                 .map(ClipboardContent::Text);
         }
@@ -35,7 +49,12 @@ impl Handler {
     }
 }
 
-fn capture(state: &AppState, data: ClipboardContent, copied_at: i64, source_app: Option<String>) -> Option<NewItem> {
+fn capture(
+    state: &AppState,
+    data: ClipboardContent,
+    copied_at: i64,
+    source_app: Option<String>,
+) -> Option<NewItem> {
     let (kind, category, content, blob, hash) = match data {
         ClipboardContent::Files(files) => {
             let content = files.join("\n");
@@ -51,20 +70,31 @@ fn capture(state: &AppState, data: ClipboardContent, copied_at: i64, source_app:
             let png = img.to_png().ok()?;
             let bytes = png.get_bytes();
             let hash = hex(&Sha256::digest(bytes));
-            let path = state.blob_dir.join(format!("{hash}.png"));
-            if !path.exists() {
-                fs::write(&path, bytes).ok()?;
-            }
-            ("image", classify::IMAGE, format!("Image {w}×{h}"), Some(path.to_string_lossy().into_owned()), hash)
+            let path = state.store.write_blob(&hash, bytes).ok()?;
+            (
+                "image",
+                classify::IMAGE,
+                format!("Image {w}×{h}"),
+                Some(path),
+                hash,
+            )
         }
         _ => return None,
     };
-    Some(NewItem { kind, category, content, blob, hash, copied_at, source_app })
+    Some(NewItem {
+        kind,
+        category,
+        content,
+        blob,
+        hash,
+        copied_at,
+        source_app,
+    })
 }
 
 impl ClipboardHandler for Handler {
     fn on_clipboard_change(&mut self) {
-        let state = self.app.state::<Arc<AppState>>();
+        let state = &self.state;
         let is_history_paste = || {
             // Match the clipboard change, so copying identical content in another app still counts.
             let last_paste = state.last_paste_sequence.lock().unwrap();
@@ -79,25 +109,35 @@ impl ClipboardHandler for Handler {
         if is_history_paste() {
             return;
         }
-        let Some(item) = capture(&state, data, copied_at, source_app) else { return };
+        let _images = state.images.lock().unwrap();
+        let Some(item) = capture(state, data, copied_at, source_app) else {
+            return;
+        };
         if let Err(e) = state.store.upsert(item) {
             eprintln!("store error: {e}");
             return;
         }
-        state.sync_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(orphans) = state.store.prune(state.settings.lock().unwrap().max_items) {
-            for p in orphans {
-                let _ = fs::remove_file(p);
-            }
+        state
+            .sync_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Err(error) = state.store.prune(state.settings.lock().unwrap().max_items) {
+            eprintln!("Could not prune history: {error}");
         }
-        let _ = self.app.emit("items-changed", ());
+        self.events.send(Event::HistoryChanged);
     }
 }
 
-pub fn spawn(app: AppHandle) {
+pub fn spawn(state: Arc<AppState>, events: Events) {
     std::thread::spawn(move || {
-        let Ok(ctx) = ClipboardContext::new() else { return };
-        let handler = Handler { app, ctx };
+        let Ok(ctx) = ClipboardContext::new() else {
+            events.send(Event::Error("Could not monitor the clipboard".into()));
+            return;
+        };
+        let handler = Handler {
+            state,
+            events: events.clone(),
+            ctx,
+        };
         #[cfg(target_os = "macos")]
         let watcher = ClipboardWatcherContext::new_with_interval(Duration::from_millis(300));
         #[cfg(not(target_os = "macos"))]
@@ -105,6 +145,8 @@ pub fn spawn(app: AppHandle) {
         if let Ok(mut w) = watcher {
             w.add_handler(handler);
             w.start_watch();
+        } else {
+            events.send(Event::Error("Could not monitor the clipboard".into()));
         }
     });
 }

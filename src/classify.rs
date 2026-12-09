@@ -39,10 +39,16 @@ fn looks_like_code(t: &str) -> bool {
     if t.len() < 8 {
         return false;
     }
-    let sym = t.chars().filter(|c| matches!(c, '{' | '}' | ';' | '(' | ')' | '=' | '<' | '>' | '[' | ']')).count();
+    let sym = t
+        .chars()
+        .filter(|c| matches!(c, '{' | '}' | ';' | '(' | ')' | '=' | '<' | '>' | '[' | ']'))
+        .count();
     let density = sym as f32 / t.chars().count() as f32;
     let kws = kw_re().find_iter(t).count();
-    let indented = lines.iter().filter(|l| l.starts_with("    ") || l.starts_with('\t')).count();
+    let indented = lines
+        .iter()
+        .filter(|l| l.starts_with("    ") || l.starts_with('\t'))
+        .count();
     let mut score = 0;
     if density > 0.04 {
         score += 1;
@@ -73,12 +79,18 @@ mod tests {
 
     #[test]
     fn code() {
-        assert_eq!(classify_text("fn main() {\n    let x = 1;\n    println!(\"{}\", x);\n}"), CODE);
+        assert_eq!(
+            classify_text("fn main() {\n    let x = 1;\n    println!(\"{}\", x);\n}"),
+            CODE
+        );
         assert_eq!(classify_text("const a = (b) => { return b; };"), CODE);
     }
 
     #[test]
     fn plain() {
-        assert_eq!(classify_text("Meeting moved to 3pm tomorrow, bring the notes."), TEXT);
+        assert_eq!(
+            classify_text("Meeting moved to 3pm tomorrow, bring the notes."),
+            TEXT
+        );
     }
 }

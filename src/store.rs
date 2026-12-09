@@ -1,9 +1,14 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::{path::Path, sync::Mutex};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 pub struct Store {
     conn: Mutex<Connection>,
+    blobs: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -54,7 +59,26 @@ pub fn now_ms() -> i64 {
 
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let blobs = path.with_file_name("blobs");
         let mut conn = Connection::open(path)?;
+        conn.create_scalar_function(
+            "history_category",
+            3,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let category: String = ctx.get(0)?;
+                let kind: String = ctx.get(1)?;
+                if matches!(
+                    category.as_str(),
+                    "text" | "code" | "link" | "image" | "file"
+                ) || kind != "text"
+                {
+                    return Ok(category);
+                }
+                Ok(crate::classify::classify_text(ctx.get_raw(2).as_str()?).to_owned())
+            },
+        )?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512;
              CREATE TABLE IF NOT EXISTS items(
@@ -76,11 +100,20 @@ impl Store {
              CREATE TABLE IF NOT EXISTS seen_remote(uuid TEXT PRIMARY KEY, etag TEXT NOT NULL);",
         )?;
         // synced: 0 = not uploaded, 1 = uploaded (or pulled), 2 = skipped (too large / unreadable).
-        let _ = conn.execute("ALTER TABLE items ADD COLUMN synced INTEGER NOT NULL DEFAULT 0", []);
         let tx = conn.transaction()?;
         let has_column = |name: &str| {
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name=?1)", [name], |r| r.get::<_, bool>(0))
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name=?1)",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )
         };
+        if !has_column("synced")? {
+            tx.execute(
+                "ALTER TABLE items ADD COLUMN synced INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         if !has_column("source_app")? {
             tx.execute("ALTER TABLE items ADD COLUMN source_app TEXT", [])?;
         }
@@ -89,7 +122,47 @@ impl Store {
             tx.execute("UPDATE items SET copied_at=created", [])?;
         }
         tx.commit()?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            blobs,
+        })
+    }
+
+    fn blob_name(&self, hash: &str) -> Option<PathBuf> {
+        (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| self.blobs.join(format!("{hash}.png")))
+    }
+
+    pub fn blob_path(&self, hash: &str) -> Option<String> {
+        let path = self.blob_name(hash)?;
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        metadata
+            .is_file()
+            .then(|| path.to_string_lossy().into_owned())
+    }
+
+    pub fn write_blob(&self, hash: &str, png: &[u8]) -> std::io::Result<String> {
+        let path = self
+            .blob_name(hash)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        if let Some(path) = self.blob_path(hash) {
+            return Ok(path);
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&self.blobs)?;
+        file.write_all(png)?;
+        match file.persist_noclobber(&path) {
+            Ok(_) => Ok(path.to_string_lossy().into_owned()),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.blob_path(hash).ok_or(error.error)
+            }
+            Err(error) => Err(error.error),
+        }
+    }
+
+    fn remove_blob(&self, hash: &str) {
+        if let Some(path) = self.blob_path(hash) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Inserts a new item, or bumps an existing one with the same hash to the top.
@@ -110,15 +183,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn list(&self, category: Option<&str>, query: &str, limit: i64) -> rusqlite::Result<Vec<Item>> {
+    pub fn list(
+        &self,
+        category: Option<&str>,
+        query: &str,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<Item>> {
         let c = self.conn.lock().unwrap();
-        let like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+        let like = format!(
+            "%{}%",
+            query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
         let mut st = c.prepare(
-            "SELECT id, kind, category, preview, blob, COALESCE(copied_at,created), source_app,
+            "SELECT id, kind, history_category(category,kind,content), preview, hash, COALESCE(copied_at,created), source_app,
                     CASE WHEN kind='text' THEN length(CAST(content AS BLOB)) END,
                     CASE WHEN kind='file' THEN length(content)-length(replace(content,char(10),''))+1 END,
                     pinned, sync
-               FROM items WHERE (?1 IS NULL OR category=?1) AND content LIKE ?2 ESCAPE '\\'
+               FROM items WHERE (?1 IS NULL OR history_category(category,kind,content)=?1) AND content LIKE ?2 ESCAPE '\\'
               ORDER BY pinned DESC, created DESC LIMIT ?3",
         )?;
         let rows = st.query_map(params![category, like, limit], |r| {
@@ -127,7 +211,11 @@ impl Store {
                 kind: r.get(1)?,
                 category: r.get(2)?,
                 preview: r.get(3)?,
-                blob: r.get(4)?,
+                blob: if r.get_ref(1)?.as_str()? == "image" {
+                    self.blob_path(r.get_ref(4)?.as_str()?)
+                } else {
+                    None
+                },
                 copied_at: r.get(5)?,
                 source_app: r.get(6)?,
                 size_bytes: r.get(7)?,
@@ -141,7 +229,9 @@ impl Store {
         drop(c);
         for item in &mut items {
             if item.kind == "image" {
-                item.size_bytes = item.blob.as_deref()
+                item.size_bytes = item
+                    .blob
+                    .as_deref()
                     .and_then(|path| std::fs::metadata(path).ok())
                     .and_then(|metadata| i64::try_from(metadata.len()).ok());
             }
@@ -152,9 +242,21 @@ impl Store {
     /// Returns (kind, full content, blob path) for an item.
     pub fn content(&self, id: i64) -> rusqlite::Result<Option<(String, String, Option<String>)>> {
         let c = self.conn.lock().unwrap();
-        c.query_row("SELECT kind, content, blob FROM items WHERE id=?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        c.query_row(
+            "SELECT kind, content, hash FROM items WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    if r.get_ref(0)?.as_str()? == "image" {
+                        self.blob_path(r.get_ref(2)?.as_str()?)
+                    } else {
+                        None
+                    },
+                ))
+            },
+        )
         .optional()
     }
 
@@ -166,18 +268,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete(&self, id: i64) -> rusqlite::Result<Option<String>> {
-        let c = self.conn.lock().unwrap();
-        let row: Option<(Option<String>, i64, String)> = c
-            .query_row("SELECT blob, synced, uuid FROM items WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let row: Option<(String, i64, String)> = tx
+            .query_row("SELECT CASE WHEN kind='image' THEN hash ELSE '' END, synced, uuid FROM items WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-        let Some((blob, synced, uuid)) = row else { return Ok(None) };
+        let Some((blob, synced, uuid)) = row else {
+            return Ok(());
+        };
         if synced == 1 {
             // Tell the bucket (and other devices) about the deletion on the next sync.
-            c.execute("INSERT OR IGNORE INTO pending_deletes(uuid) VALUES(?1)", [uuid])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_deletes(uuid) VALUES(?1)",
+                [uuid],
+            )?;
         }
-        c.execute("DELETE FROM items WHERE id=?1", [id])?;
-        Ok(blob)
+        tx.execute("DELETE FROM items WHERE id=?1", [id])?;
+        tx.commit()?;
+        self.remove_blob(&blob);
+        Ok(())
     }
 
     pub fn set_flag(&self, id: i64, column: &str, value: bool) -> rusqlite::Result<()> {
@@ -186,54 +296,68 @@ impl Store {
             "sync" => "sync",
             _ => return Ok(()),
         };
-        self.conn.lock().unwrap().execute(&format!("UPDATE items SET {col}=?1 WHERE id=?2"), params![value as i64, id])?;
+        self.conn.lock().unwrap().execute(
+            &format!("UPDATE items SET {col}=?1 WHERE id=?2"),
+            params![value as i64, id],
+        )?;
         Ok(())
     }
 
     pub fn counts(&self) -> rusqlite::Result<Vec<(String, i64)>> {
         let c = self.conn.lock().unwrap();
-        let mut st = c.prepare("SELECT category, COUNT(*) FROM items GROUP BY category")?;
+        let mut st = c.prepare("SELECT history_category(category,kind,content) AS display_category, COUNT(*) FROM items GROUP BY display_category")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect()
     }
 
-    /// Keeps pinned items plus the newest `keep` others; returns orphaned blob paths.
-    pub fn prune(&self, keep: i64) -> rusqlite::Result<Vec<String>> {
+    /// Keeps pinned items plus the newest `keep` others; removes orphaned blobs.
+    pub fn prune(&self, keep: i64) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         let sql = "FROM items WHERE pinned=0 AND id NOT IN (SELECT id FROM items WHERE pinned=0 ORDER BY created DESC LIMIT ?1)";
         let blobs: Vec<String> = {
-            let mut st = c.prepare(&format!("SELECT blob {sql} AND blob IS NOT NULL"))?;
-            let v = st.query_map([keep], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            v
+            let mut st = c.prepare(&format!("SELECT hash {sql} AND kind='image'"))?;
+            st.query_map([keep], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
         };
         c.execute(&format!("DELETE {sql}"), [keep])?;
-        Ok(blobs)
+        for hash in blobs {
+            self.remove_blob(&hash);
+        }
+        Ok(())
     }
 
     pub fn get_kv(&self, key: &str) -> Option<String> {
         let c = self.conn.lock().unwrap();
-        c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0)).optional().ok().flatten()
+        c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn set_kv(&self, key: &str, value: &str) -> rusqlite::Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![key, value])?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+            params![key, value],
+        )?;
         Ok(())
     }
 
-    /// Deletes history (optionally keeping pinned items); returns orphaned blob paths.
-    pub fn clear(&self, keep_pinned: bool) -> rusqlite::Result<Vec<String>> {
+    /// Deletes history (optionally keeping pinned items); removes orphaned blobs.
+    pub fn clear(&self, keep_pinned: bool) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         let cond = if keep_pinned { "WHERE pinned=0" } else { "" };
         let blobs: Vec<String> = {
-            let mut st = c.prepare(&format!("SELECT blob FROM items {cond} {} blob IS NOT NULL", if keep_pinned { "AND" } else { "WHERE" }))?;
-            let v = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            v
+            let mut st = c.prepare(&format!(
+                "SELECT hash FROM items {cond} {} kind='image'",
+                if keep_pinned { "AND" } else { "WHERE" }
+            ))?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
         c.execute(&format!("DELETE FROM items {cond}"), [])?;
-        Ok(blobs)
+        for hash in blobs {
+            self.remove_blob(&hash);
+        }
+        Ok(())
     }
 
     // ---- sync support ----
@@ -241,10 +365,13 @@ impl Store {
     pub fn pending_uploads(&self, categories: &[String]) -> rusqlite::Result<Vec<Upload>> {
         let c = self.conn.lock().unwrap();
         let mut sql = String::from(
-            "SELECT id, uuid, kind, category, content, blob, hash, COALESCE(copied_at,created), source_app FROM items WHERE synced=0 AND kind!='file' AND (sync=1",
+            "SELECT id, uuid, kind, history_category(category,kind,content), content, hash, COALESCE(copied_at,created), source_app FROM items WHERE synced=0 AND kind!='file' AND (sync=1",
         );
         if !categories.is_empty() {
-            sql.push_str(&format!(" OR category IN ({})", vec!["?"; categories.len()].join(",")));
+            sql.push_str(&format!(
+                " OR history_category(category,kind,content) IN ({})",
+                vec!["?"; categories.len()].join(",")
+            ));
         }
         sql.push(')');
         let mut st = c.prepare(&sql)?;
@@ -255,24 +382,35 @@ impl Store {
                 kind: r.get(2)?,
                 category: r.get(3)?,
                 content: r.get(4)?,
-                blob: r.get(5)?,
-                hash: r.get(6)?,
-                created: r.get(7)?,
-                source_app: r.get(8)?,
+                blob: if r.get_ref(2)?.as_str()? == "image" {
+                    self.blob_path(r.get_ref(5)?.as_str()?)
+                } else {
+                    None
+                },
+                hash: r.get(5)?,
+                created: r.get(6)?,
+                source_app: r.get(7)?,
             })
         })?;
         rows.collect()
     }
 
     pub fn set_synced(&self, id: i64, state: i64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute("UPDATE items SET synced=?1 WHERE id=?2", params![state, id])?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE items SET synced=?1 WHERE id=?2", params![state, id])?;
         Ok(())
     }
 
     /// Adds an item pulled from the bucket. Returns false if it (or identical content) already exists.
     pub fn insert_remote(&self, it: &Upload) -> rusqlite::Result<bool> {
         let c = self.conn.lock().unwrap();
-        let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE uuid=?1)", [&it.uuid], |r| r.get(0))?;
+        let exists: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE uuid=?1)",
+            [&it.uuid],
+            |r| r.get(0),
+        )?;
         if exists {
             return Ok(false);
         }
@@ -286,13 +424,22 @@ impl Store {
     }
 
     /// Removes an item because it was deleted elsewhere. Outer `Some` means a row existed.
-    pub fn delete_by_uuid(&self, uuid: &str) -> rusqlite::Result<Option<Option<String>>> {
+    pub fn delete_by_uuid(&self, uuid: &str) -> rusqlite::Result<bool> {
         let c = self.conn.lock().unwrap();
-        let row: Option<Option<String>> = c.query_row("SELECT blob FROM items WHERE uuid=?1", [uuid], |r| r.get(0)).optional()?;
+        let row: Option<Option<String>> = c
+            .query_row(
+                "SELECT CASE WHEN kind='image' THEN hash END FROM items WHERE uuid=?1",
+                [uuid],
+                |r| r.get(0),
+            )
+            .optional()?;
         if row.is_some() {
             c.execute("DELETE FROM items WHERE uuid=?1", [uuid])?;
         }
-        Ok(row)
+        if let Some(Some(ref hash)) = row {
+            self.remove_blob(hash);
+        }
+        Ok(row.is_some())
     }
 
     pub fn pending_deletes(&self) -> rusqlite::Result<Vec<String>> {
@@ -303,13 +450,21 @@ impl Store {
     }
 
     pub fn clear_pending_delete(&self, uuid: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute("DELETE FROM pending_deletes WHERE uuid=?1", [uuid])?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM pending_deletes WHERE uuid=?1", [uuid])?;
         Ok(())
     }
 
     pub fn seen_etag(&self, uuid: &str) -> Option<String> {
         let c = self.conn.lock().unwrap();
-        c.query_row("SELECT etag FROM seen_remote WHERE uuid=?1", [uuid], |r| r.get(0)).optional().ok().flatten()
+        c.query_row("SELECT etag FROM seen_remote WHERE uuid=?1", [uuid], |r| {
+            r.get(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn set_seen(&self, uuid: &str, etag: &str) -> rusqlite::Result<()> {
@@ -347,7 +502,12 @@ mod tests {
     fn copy_metadata_survives_paste_and_updates_on_recopy() {
         let s = temp_store("copy-metadata");
         let content = "汉é".repeat(200);
-        s.upsert(NewItem { copied_at: 100, source_app: Some("Editor".into()), ..text(&content, "text") }).unwrap();
+        s.upsert(NewItem {
+            copied_at: 100,
+            source_app: Some("Editor".into()),
+            ..text(&content, "text")
+        })
+        .unwrap();
         let mut items = s.list(None, "", 10).unwrap();
         let first = items.pop().unwrap();
         s.set_flag(first.id, "pinned", true).unwrap();
@@ -358,7 +518,12 @@ mod tests {
         assert_eq!(pasted.size_bytes, Some(content.len() as i64));
         assert_eq!(pasted.preview.chars().count(), PREVIEW_CHARS);
 
-        s.upsert(NewItem { copied_at: 200, source_app: Some("Browser".into()), ..text(&content, "text") }).unwrap();
+        s.upsert(NewItem {
+            copied_at: 200,
+            source_app: Some("Browser".into()),
+            ..text(&content, "text")
+        })
+        .unwrap();
         let mut items = s.list(None, "", 10).unwrap();
         assert_eq!(items.len(), 1);
         let copied = items.pop().unwrap();
@@ -375,7 +540,11 @@ mod tests {
     fn migrates_copy_metadata_for_existing_history() {
         let path = std::env::temp_dir().join(format!("cvp-legacy-{}.db", uuid::Uuid::new_v4()));
         let s = Store::open(&path).unwrap();
-        s.upsert(NewItem { copied_at: 123, ..text("old item", "text") }).unwrap();
+        s.upsert(NewItem {
+            copied_at: 123,
+            ..text("old item", "text")
+        })
+        .unwrap();
         s.conn.lock().unwrap().execute_batch(
             "ALTER TABLE items DROP COLUMN source_app; ALTER TABLE items DROP COLUMN copied_at;",
         ).unwrap();
@@ -394,18 +563,21 @@ mod tests {
 
     #[test]
     fn reports_image_blob_size() {
-        let s = temp_store("image-size");
-        let path = std::env::temp_dir().join(format!("cvp-image-{}.png", uuid::Uuid::new_v4()));
-        std::fs::write(&path, [0; 128]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("clipboard.db")).unwrap();
+        std::fs::create_dir(&s.blobs).unwrap();
+        let hash = "a".repeat(64);
+        let path = s.write_blob(&hash, &[0; 128]).unwrap();
         s.upsert(NewItem {
             kind: "image",
             category: "image",
             content: "Image 10×10".into(),
-            blob: Some(path.to_string_lossy().into_owned()),
-            hash: "image-hash".into(),
+            blob: Some(path.clone()),
+            hash,
             copied_at: 123,
             source_app: Some("Preview".into()),
-        }).unwrap();
+        })
+        .unwrap();
         let image = s.list(None, "", 10).unwrap().pop().unwrap();
         assert_eq!(image.size_bytes, Some(128));
         assert_eq!(image.source_app.as_deref(), Some("Preview"));
@@ -418,7 +590,16 @@ mod tests {
         let s = temp_store("uploads");
         s.upsert(text("a code", "code")).unwrap();
         s.upsert(text("a note", "text")).unwrap();
-        s.upsert(NewItem { kind: "file", category: "file", content: "/x\n/y".into(), blob: None, hash: "hf".into(), copied_at: now_ms(), source_app: None }).unwrap();
+        s.upsert(NewItem {
+            kind: "file",
+            category: "file",
+            content: "/x\n/y".into(),
+            blob: None,
+            hash: "hf".into(),
+            copied_at: now_ms(),
+            source_app: None,
+        })
+        .unwrap();
 
         let cats = vec!["code".to_string()];
         let up = s.pending_uploads(&cats).unwrap();
@@ -441,11 +622,27 @@ mod tests {
     #[test]
     fn remote_insert_dedups_and_deletes_become_tombstones() {
         let s = temp_store("remote");
-        let remote = Upload { id: 0, uuid: "u1".into(), kind: "text".into(), category: "text".into(), content: "hi".into(), blob: None, hash: "hh".into(), created: 1, source_app: Some("Editor".into()) };
+        let remote = Upload {
+            id: 0,
+            uuid: "u1".into(),
+            kind: "text".into(),
+            category: "text".into(),
+            content: "hi".into(),
+            blob: None,
+            hash: "hh".into(),
+            created: 1,
+            source_app: Some("Editor".into()),
+        };
         assert!(s.insert_remote(&remote).unwrap());
         assert!(!s.insert_remote(&remote).unwrap(), "same uuid is ignored");
-        let same_hash = Upload { uuid: "u2".into(), ..remote };
-        assert!(!s.insert_remote(&same_hash).unwrap(), "same content is ignored");
+        let same_hash = Upload {
+            uuid: "u2".into(),
+            ..remote
+        };
+        assert!(
+            !s.insert_remote(&same_hash).unwrap(),
+            "same content is ignored"
+        );
 
         // A pulled item is marked synced, so deleting it queues a tombstone.
         let item = s.list(None, "", 10).unwrap().pop().unwrap();
@@ -464,10 +661,20 @@ mod tests {
     #[test]
     fn remote_delete_removes_local_without_tombstone() {
         let s = temp_store("tomb");
-        let remote = Upload { id: 0, uuid: "u9".into(), kind: "text".into(), category: "text".into(), content: "bye".into(), blob: None, hash: "hb".into(), created: 1, source_app: None };
+        let remote = Upload {
+            id: 0,
+            uuid: "u9".into(),
+            kind: "text".into(),
+            category: "text".into(),
+            content: "bye".into(),
+            blob: None,
+            hash: "hb".into(),
+            created: 1,
+            source_app: None,
+        };
         s.insert_remote(&remote).unwrap();
-        assert!(s.delete_by_uuid("u9").unwrap().is_some());
-        assert!(s.delete_by_uuid("u9").unwrap().is_none());
+        assert!(s.delete_by_uuid("u9").unwrap());
+        assert!(!s.delete_by_uuid("u9").unwrap());
         assert!(s.pending_deletes().unwrap().is_empty());
     }
 }

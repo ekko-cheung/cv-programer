@@ -1,0 +1,30 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod classify;
+mod clipboard_metadata;
+mod desktop;
+mod panel;
+mod s3;
+mod settings;
+mod settings_view;
+mod store;
+mod syncer;
+mod watcher;
+
+use app::AppState;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = std::env::var_os("CV_PROGRAMER_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            directories::BaseDirs::new().map(|dirs| dirs.data_dir().join("com.cvprogramer.app"))
+        })
+        .ok_or("Cannot resolve the application data directory")?;
+    let state = AppState::open(&data_dir)?;
+    cpui::run_in_background(
+        cpui::Options::new("CV Programer"),
+        app::DesktopApp::new(state),
+    )?;
+    Ok(())
+}
