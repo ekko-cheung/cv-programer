@@ -202,15 +202,43 @@ pub fn simulate_paste() -> Result<(), String> {
     paste.and(release).map_err(|error| error.to_string())
 }
 
+#[cfg(target_os = "macos")]
 pub fn glass(ui: &cpui::Ui<'_>) -> bool {
-    #[cfg(target_os = "macos")]
-    return window_vibrancy::apply_vibrancy(
-        ui,
-        window_vibrancy::NSVisualEffectMaterial::Popover,
-        Some(window_vibrancy::NSVisualEffectState::Active),
-        Some(14.0),
-    )
-    .is_ok();
-    #[cfg(target_os = "windows")]
-    return window_vibrancy::apply_acrylic(ui, Some((0, 0, 0, 0))).is_ok();
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+        NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+    };
+
+    let Some(main) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Ok(handle) = ui.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return false;
+    };
+
+    // The borrowed AppKit handle keeps the content view valid for this call on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(parent) = (unsafe { content.superview() }) else {
+        return false;
+    };
+    let effect = NSVisualEffectView::initWithFrame(main.alloc(), content.frame());
+    effect.setMaterial(NSVisualEffectMaterial::Popover);
+    effect.setState(NSVisualEffectState::Active);
+    effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    effect.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    // CPUI draws into a sublayer of the content view. A child view would cover that sublayer.
+    parent.addSubview_positioned_relativeTo(&effect, NSWindowOrderingMode::Below, Some(content));
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub fn glass(ui: &cpui::Ui<'_>) -> bool {
+    window_vibrancy::apply_acrylic(ui, Some((0, 0, 0, 0))).is_ok()
 }
