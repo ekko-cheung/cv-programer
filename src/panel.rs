@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use cpui::{Bitmap, FontKind, Key, Shortcut, Ui};
+use cpui::{Bitmap, FontKind, IconName, Key, Shortcut, Ui};
 
 use crate::{
+    classify::is_terminal_output,
     desktop,
+    panel_preview::{self, Preview},
     settings::Appearance,
     store::{Item, Store},
 };
@@ -21,8 +23,16 @@ pub enum Action {
     Close,
     Settings,
     Paste(i64),
+    Preview(i64),
     Flag(i64, &'static str, bool),
     Delete(i64),
+}
+
+#[derive(Clone, Copy)]
+enum Row {
+    Section(&'static str),
+    Terminal(i64, usize),
+    Item(i64, usize),
 }
 
 #[derive(Default)]
@@ -33,7 +43,11 @@ pub struct Panel {
     category: usize,
     items: Vec<Item>,
     counts: HashMap<String, i64>,
+    rows: Vec<Row>,
+    search_focused: bool,
+    pub preview: Option<Preview>,
     thumbnails: HashMap<i64, Option<Bitmap>>,
+    thumbnail_requests: Vec<(i64, String)>,
     selection: usize,
     focused_once: bool,
     pointer: Option<(f32, f32)>,
@@ -80,8 +94,8 @@ impl Panel {
                     .filter(|item| item.blob.is_some())
                     .map(|item| item.id)
                     .collect();
-                self.thumbnails
-                    .retain(|id, value| value.is_some() && available.contains(id));
+                self.thumbnails.retain(|id, _| available.contains(id));
+                self.rows = history_rows(&items, self.query.trim().is_empty());
                 self.items = items;
             }
             Err(error) => self.notice = Some(error.to_string()),
@@ -97,7 +111,35 @@ impl Panel {
         }
     }
 
-    pub fn render(&mut self, ui: &mut Ui<'_>, store: &Store) -> Option<Action> {
+    pub fn open_preview(&mut self, ui: &mut Ui<'_>, id: i64) -> Option<uuid::Uuid> {
+        let item = self.items.iter().find(|item| item.id == id)?;
+        let preview = Preview::new(item);
+        let request = preview.request;
+        self.preview = Some(preview);
+        ui.open_dialog(panel_preview::DIALOG);
+        Some(request)
+    }
+
+    pub fn take_thumbnail_requests(&mut self) -> Vec<(i64, String)> {
+        std::mem::take(&mut self.thumbnail_requests)
+    }
+
+    pub fn thumbnail_loaded(&mut self, id: i64, path: &str, bitmap: Option<Bitmap>) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.id == id && item.blob.as_deref() == Some(path))
+        {
+            self.thumbnails.insert(id, bitmap);
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        ui: &mut Ui<'_>,
+        store: &Store,
+        update_available: bool,
+    ) -> Option<Action> {
         if ui.window_focused() {
             self.focused_once = true;
         } else if self.focused_once && !self.pinned {
@@ -117,10 +159,14 @@ impl Panel {
         let pointer_moved = std::mem::replace(&mut self.pointer, pointer) != pointer;
         let mut action = None;
         let mut scroll_selection = false;
-        if ui.take_key(Key::Escape) {
+        let modal = ui.is_dialog_open(panel_preview::DIALOG);
+        if !modal && ui.shortcut_pressed(Shortcut::command('f')) {
+            self.focus_search = true;
+        }
+        if !modal && ui.take_key(Key::Escape) {
             return Some(Action::Close);
         }
-        if ui.take_key(Key::Tab) {
+        if !modal && ui.take_key(Key::Tab) {
             let step = if ui.input().shift {
                 CATEGORIES.len() - 1
             } else {
@@ -131,35 +177,47 @@ impl Panel {
         }
         self.refresh(store);
 
-        if ui.take_key(Key::Up) {
+        if !modal && ui.take_key(Key::Up) {
             self.selection = self.selection.saturating_sub(1);
+            self.search_focused = false;
+            ui.clear_focus();
             scroll_selection = true;
         }
-        if ui.take_key(Key::Down) {
+        if !modal && ui.take_key(Key::Down) {
             self.selection = (self.selection + 1).min(self.items.len().saturating_sub(1));
+            self.search_focused = false;
+            ui.clear_focus();
             scroll_selection = true;
         }
 
-        let pin = ui.shortcut_pressed(Shortcut::command('p'));
-        let delete = ui
-            .input()
-            .shortcuts
-            .contains(&Shortcut::command(Key::Backspace));
-        if delete {
-            ui.take_key(Key::Backspace);
-        }
-        if let Some(item) = self.items.get(self.selection) {
-            if ui.key_pressed(Key::Enter) {
-                action = Some(Action::Paste(item.id));
-            } else if pin {
-                action = Some(Action::Flag(item.id, "pinned", !item.pinned));
-            } else if delete {
-                action = Some(Action::Delete(item.id));
+        if !modal {
+            let pin = ui.shortcut_pressed(Shortcut::command('p'));
+            let delete = (!self.search_focused && ui.take_key(Key::Delete))
+                || ((!self.search_focused || self.query.is_empty())
+                    && ui
+                        .input()
+                        .shortcuts
+                        .contains(&Shortcut::command(Key::Backspace)));
+            if delete {
+                ui.take_key(Key::Backspace);
             }
-        }
-        for (item, digit) in self.items.iter().zip('1'..='9') {
-            if ui.shortcut_pressed(Shortcut::command(digit)) {
-                action = Some(Action::Paste(item.id));
+            let preview = ui.take_key(Key::F2)
+                || (!self.search_focused && (ui.take_key(Key::Right) || ui.take_key(Key::Space)));
+            if let Some(item) = self.items.get(self.selection) {
+                if preview {
+                    action = Some(Action::Preview(item.id));
+                } else if ui.key_pressed(Key::Enter) {
+                    action = Some(Action::Paste(item.id));
+                } else if pin {
+                    action = Some(Action::Flag(item.id, "pinned", !item.pinned));
+                } else if delete {
+                    action = Some(Action::Delete(item.id));
+                }
+            }
+            for (item, digit) in self.items.iter().zip('1'..='9') {
+                if ui.shortcut_pressed(Shortcut::command(digit)) {
+                    action = Some(Action::Paste(item.id));
+                }
             }
         }
 
@@ -178,6 +236,7 @@ impl Panel {
                     if std::mem::take(&mut self.focus_search) {
                         ui.focus(&search);
                     }
+                    self.search_focused = search.focused();
                     if search.changed() {
                         self.selection = 0;
                         self.items.clear();
@@ -185,7 +244,8 @@ impl Panel {
                         scroll_selection = true;
                         action = None;
                     }
-                    if search.submitted()
+                    if !modal
+                        && search.submitted()
                         && let Some(item) = self.items.get(self.selection)
                     {
                         action = Some(Action::Paste(item.id));
@@ -235,29 +295,54 @@ impl Panel {
                 } else {
                     let mut hovered = None;
                     let list = ui
-                        .list(self.items.len())
+                        .list(self.rows.len())
                         .h_fill()
-                        .row_height(65)
-                        .row_key(|index| self.items[index].id)
-                        .show(|ui, index| {
-                            let item = &self.items[index];
-                            let thumbnail = item.blob.as_ref().and_then(|path| {
-                                self.thumbnails
-                                    .entry(item.id)
-                                    .or_insert_with(|| load_thumbnail(path))
-                                    .as_ref()
-                            });
-                            let (clicked, row) =
-                                render_row(ui, item, thumbnail, index, self.selection == index);
-                            if clicked.is_some() {
-                                action = clicked;
+                        .estimated_row_height(49)
+                        .row_key(|index| match self.rows[index] {
+                            Row::Section(label) => (0, label, 0),
+                            Row::Terminal(id, _) => (1, "", id),
+                            Row::Item(id, _) => (2, "", id),
+                        })
+                        .show(|ui, row| match self.rows[row] {
+                            Row::Section(label) => {
+                                ui.row().h(26).px(8).items_center().children(|ui| {
+                                    ui.text(label).text_size(11).font_bold().muted();
+                                });
                             }
-                            if row.hovered() && ui.input().pointer.is_some() {
-                                hovered = Some(index);
+                            Row::Terminal(_, count) => {
+                                ui.row().h(23).px(8).items_center().children(|ui| {
+                                    ui.text(format_args!("Terminal output · {count} clips"))
+                                        .text_size(10)
+                                        .muted();
+                                });
+                            }
+                            Row::Item(_, index) => {
+                                let item = &self.items[index];
+                                let thumbnail = item.blob.as_ref().and_then(|path| {
+                                    self.thumbnails
+                                        .entry(item.id)
+                                        .or_insert_with(|| {
+                                            self.thumbnail_requests.push((item.id, path.clone()));
+                                            None
+                                        })
+                                        .as_ref()
+                                });
+                                let (clicked, row) =
+                                    render_row(ui, item, thumbnail, index, self.selection == index);
+                                if clicked.is_some() {
+                                    action = clicked;
+                                }
+                                if row.hovered() && ui.input().pointer.is_some() {
+                                    hovered = Some(index);
+                                }
                             }
                         });
                     if scroll_selection {
-                        ui.scroll_to_row(&list, self.selection);
+                        if let Some(row) = self.rows.iter().position(
+                            |row| matches!(row, Row::Item(_, index) if *index == self.selection),
+                        ) {
+                            ui.scroll_to_row(&list, row);
+                        }
                     } else if let Some(index) = hovered
                         && pointer_moved
                     {
@@ -276,15 +361,28 @@ impl Panel {
                         "Ctrl+"
                     };
                     ui.text(format_args!(
-                        "↑↓ Select   Enter Paste   Tab Category   {modifier}P Pin   Esc Close"
+                        "↑↓ Select   Enter Paste   F2 Preview   {modifier}P Pin   Esc Close"
                     ))
                     .muted();
                     ui.spacer();
-                    if ui.button("Settings").small().clicked() {
+                    if ui
+                        .button(if update_available {
+                            "Update available"
+                        } else {
+                            "Settings"
+                        })
+                        .small()
+                        .clicked()
+                    {
                         action = Some(Action::Settings);
                     }
                 });
             });
+        if let Some(preview) = &mut self.preview
+            && let Some(id) = preview.render(ui)
+        {
+            action = Some(Action::Paste(id));
+        }
         action
     }
 }
@@ -297,96 +395,227 @@ fn render_row(
     selected: bool,
 ) -> (Option<Action>, cpui::Response) {
     let mut action = None;
-    let selected_color = ui.theme().accent.alpha(0.14);
-    let hover_color = ui.theme().muted;
+    let accent = ui.theme().accent;
+    let surface = ui.theme().surface;
+    let hover = ui.theme().muted;
+    let border = ui.theme().border;
+    let exact = exact_time(item.copied_at);
     let (_, row) = ui
         .row()
         .w_fill()
-        .h_fill()
-        .px(8)
+        .h(49)
+        .px(7)
         .gap(7)
         .items_center()
         .rounded(6)
-        .when(selected, |row| row.bg(selected_color))
-        .hover(|style| {
-            if selected {
-                style
-            } else {
-                style.bg(hover_color)
-            }
+        .bg(if selected {
+            accent.alpha(0.14)
+        } else {
+            surface
         })
+        .border(1, if selected { accent.alpha(0.7) } else { border })
+        .hover(|style| if selected { style } else { style.bg(hover) })
         .children_with_response(|ui| {
-            ui.text(&item.category).muted().w(42).truncate();
-            if let Some(thumbnail) = thumbnail {
-                ui.image(thumbnail).alt(&item.preview).size(78, 48);
-            }
-            ui.column().w_fill().min_w(0).gap(3).children(|ui| {
-                if thumbnail.is_none() {
-                    ui.text(&item.preview)
-                        .font(if item.category == "code" {
-                            FontKind::Mono
-                        } else {
-                            FontKind::Ui
-                        })
-                        .w_fill()
-                        .line_clamp(2);
-                }
-                ui.text(metadata(item)).muted().w_fill().truncate();
-            });
-            if item.kind != "file"
-                && ui
-                    .button("Sync")
-                    .small()
-                    .ghost()
-                    .when(item.sync, |button| button.primary())
-                    .aria_label(if item.sync {
-                        "Stop syncing item"
+            ui.row()
+                .size(36, 34)
+                .center()
+                .bg_muted()
+                .rounded(5)
+                .children(|ui| {
+                    if let Some(thumbnail) = thumbnail {
+                        ui.image(thumbnail).alt(&item.preview).size(36, 34);
                     } else {
-                        "Sync item"
-                    })
-                    .clicked()
-            {
-                action = Some(Action::Flag(item.id, "sync", !item.sync));
-            }
-            if ui
-                .button(if item.pinned { "Unpin" } else { "Pin" })
-                .small()
-                .ghost()
-                .when(item.pinned, |button| button.primary())
-                .clicked()
-            {
-                action = Some(Action::Flag(item.id, "pinned", !item.pinned));
-            }
-            if ui.button("Delete").small().ghost().clicked() {
-                action = Some(Action::Delete(item.id));
+                        let icon = match item.category.as_str() {
+                            "code" if is_terminal_output(&item.preview) => IconName::Terminal,
+                            "code" => IconName::FileCode,
+                            "link" => IconName::Link,
+                            "image" => IconName::Image,
+                            "file" => IconName::Files,
+                            _ => IconName::FileText,
+                        };
+                        ui.icon(icon).size(17);
+                    }
+                });
+            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                let summary = item
+                    .preview
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                ui.text(if summary.is_empty() {
+                    "Whitespace"
+                } else {
+                    &summary
+                })
+                .font(if item.category == "code" {
+                    FontKind::Mono
+                } else {
+                    FontKind::Ui
+                })
+                .text_size(13)
+                .w_fill()
+                .truncate();
+                ui.text(metadata(item))
+                    .text_size(10)
+                    .muted()
+                    .w_fill()
+                    .truncate();
+            });
+
+            if selected {
+                if icon_button(ui, "Preview item", IconName::Eye, false) {
+                    action = Some(Action::Preview(item.id));
+                }
+                if item.kind != "file"
+                    && icon_button(
+                        ui,
+                        if item.sync {
+                            "Stop syncing item"
+                        } else {
+                            "Sync item"
+                        },
+                        IconName::Cloud,
+                        item.sync,
+                    )
+                {
+                    action = Some(Action::Flag(item.id, "sync", !item.sync));
+                }
+                if icon_button(
+                    ui,
+                    if item.pinned {
+                        "Unpin item"
+                    } else {
+                        "Pin item"
+                    },
+                    IconName::Pin,
+                    item.pinned,
+                ) {
+                    action = Some(Action::Flag(item.id, "pinned", !item.pinned));
+                }
+                if icon_button(ui, "Delete item", IconName::Trash, false) {
+                    action = Some(Action::Delete(item.id));
+                }
+            } else {
+                if item.sync {
+                    ui.icon(IconName::Cloud).size(14);
+                }
+                if item.pinned {
+                    ui.icon(IconName::Pin).size(14);
+                }
             }
             if index < 9 {
-                ui.text(if cfg!(target_os = "macos") {
-                    format!("⌘{}", index + 1)
+                let modifier = if cfg!(target_os = "macos") {
+                    "⌘"
                 } else {
-                    format!("Ctrl+{}", index + 1)
-                })
-                .font(FontKind::Mono)
-                .muted();
+                    "Ctrl+"
+                };
+                ui.text(format_args!("{modifier}{}", index + 1))
+                    .font(FontKind::Mono)
+                    .text_size(10)
+                    .muted();
             }
         });
+    if let Some(exact) = exact {
+        ui.tooltip(&row, exact);
+    }
     (
         action.or_else(|| row.clicked().then_some(Action::Paste(item.id))),
         row,
     )
 }
 
-fn load_thumbnail(path: &str) -> Option<Bitmap> {
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let rgba = reader.decode().ok()?.thumbnail(156, 96).into_rgba8();
-    let (width, height) = rgba.dimensions();
-    Bitmap::from_rgba(width, height, rgba.into_raw())
+fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName, active: bool) -> bool {
+    ui.button(label)
+        .icon(icon)
+        .icon_only()
+        .small()
+        .ghost()
+        .when(active, |button| button.primary())
+        .tooltip(label)
+        .clicked()
+}
+
+fn history_rows(items: &[Item], group_terminal: bool) -> Vec<Row> {
+    let now = chrono::Local::now().date_naive();
+    let mut section = None;
+    let mut rows = Vec::with_capacity(items.len() + 4);
+    let section_for = |item: &Item| {
+        if item.pinned {
+            return "Pinned";
+        }
+        let day = chrono::DateTime::from_timestamp_millis(item.activity_at)
+            .map(|date| date.with_timezone(&chrono::Local).date_naive());
+        if day == Some(now) {
+            "Today"
+        } else if day.is_some() && day == now.pred_opt() {
+            "Yesterday"
+        } else {
+            "Earlier"
+        }
+    };
+    let mut index = 0;
+    while let Some(item) = items.get(index) {
+        let label = section_for(item);
+        if section != Some(label) {
+            rows.push(Row::Section(label));
+            section = Some(label);
+        }
+        let mut end = index + 1;
+        if group_terminal
+            && item.category == "code"
+            && item.source_app.is_some()
+            && is_terminal_output(&item.preview)
+        {
+            while let Some(next) = items.get(end) {
+                let gap = items[end - 1].copied_at.saturating_sub(next.copied_at);
+                if section_for(next) != label
+                    || next.source_app != item.source_app
+                    || next.category != "code"
+                    || !(0..=5_000).contains(&gap)
+                    || !is_terminal_output(&next.preview)
+                {
+                    break;
+                }
+                end += 1;
+            }
+        }
+        if end - index > 1 {
+            rows.push(Row::Terminal(item.id, end - index));
+        }
+        for (offset, item) in items[index..end].iter().enumerate() {
+            rows.push(Row::Item(item.id, index + offset));
+        }
+        index = end;
+    }
+    rows
+}
+
+pub fn exact_time(timestamp: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(timestamp)
+        .filter(|_| timestamp > 0)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+}
+
+fn relative_time(timestamp: i64) -> String {
+    if timestamp <= 0 {
+        return "Unknown copy time".into();
+    }
+    let minutes = crate::store::now_ms().saturating_sub(timestamp) / 60_000;
+    if minutes < 1 {
+        return "Just now".into();
+    }
+    let (count, unit) = match minutes {
+        525_600.. => (minutes / 525_600, "year"),
+        43_200.. => (minutes / 43_200, "month"),
+        1_440.. => (minutes / 1_440, "day"),
+        60.. => (minutes / 60, "hour"),
+        _ => (minutes, "minute"),
+    };
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
 }
 
 fn metadata(item: &Item) -> String {
@@ -399,14 +628,7 @@ fn metadata(item: &Item) -> String {
         (_, Some(bytes)) => format!("{bytes} B"),
         _ => "Unknown size".to_owned(),
     };
-    let copied = chrono::DateTime::from_timestamp_millis(item.copied_at)
-        .filter(|_| item.copied_at > 0)
-        .map(|date| {
-            date.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_else(|| "Unknown copy time".into());
+    let copied = relative_time(item.copied_at);
     format!("{source} · {size} · {copied}")
 }
 
@@ -423,7 +645,16 @@ mod tests {
 
     impl cpui::App for TestPanel {
         fn ui(&mut self, ui: &mut Ui<'_>) {
-            if let Some(action) = self.panel.render(ui, &self.store) {
+            if let Some(action) = self.panel.render(ui, &self.store, false) {
+                if let Action::Preview(id) = action
+                    && let Some(request) = self.panel.open_preview(ui, id)
+                {
+                    self.panel
+                        .preview
+                        .as_mut()
+                        .unwrap()
+                        .complete(request, panel_preview::load(&self.store, id));
+                }
                 self.action = Some(action);
             }
         }
@@ -461,6 +692,15 @@ mod tests {
         context.input.push_key(Key::Tab);
         context.frame(&mut target, &mut app);
         assert_eq!(app.panel.category, 1);
+        context.input.push_key(Key::F2);
+        context.frame(&mut target, &mut app);
+        assert!(matches!(app.action.take(), Some(Action::Preview(id)) if id == selected));
+        context.input.push_key(Key::Escape);
+        context.frame(&mut target, &mut app);
+        assert!(
+            app.action.is_none(),
+            "Escape closes the preview before closing the panel"
+        );
         context.input.push_key(Key::Enter);
         context.frame(&mut target, &mut app);
         assert!(matches!(app.action, Some(Action::Paste(id)) if id == selected));

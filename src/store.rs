@@ -19,6 +19,7 @@ pub struct Item {
     pub preview: String,
     pub blob: Option<String>,
     pub copied_at: i64,
+    pub activity_at: i64,
     pub source_app: Option<String>,
     pub size_bytes: Option<i64>,
     pub file_count: Option<i64>,
@@ -79,6 +80,13 @@ impl Store {
                 Ok(crate::classify::classify_text(ctx.get_raw(2).as_str()?).to_owned())
             },
         )?;
+        conn.create_scalar_function(
+            "special_clip_category",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(crate::classify::special_category(ctx.get_raw(0).as_str()?)),
+        )?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512;
              CREATE TABLE IF NOT EXISTS items(
@@ -120,6 +128,17 @@ impl Store {
         if !has_column("copied_at")? {
             tx.execute("ALTER TABLE items ADD COLUMN copied_at INTEGER", [])?;
             tx.execute("UPDATE items SET copied_at=created", [])?;
+        }
+        if tx.execute(
+            "INSERT OR IGNORE INTO kv VALUES ('cpui_terminal_and_git_categories', '1')",
+            [],
+        )? == 1
+        {
+            tx.execute(
+                "UPDATE items SET category=COALESCE(special_clip_category(content), category)
+                        WHERE kind='text' AND category IN ('text','code')",
+                [],
+            )?;
         }
         tx.commit()?;
         Ok(Self {
@@ -201,7 +220,7 @@ impl Store {
             "SELECT id, kind, history_category(category,kind,content), preview, hash, COALESCE(copied_at,created), source_app,
                     CASE WHEN kind='text' THEN length(CAST(content AS BLOB)) END,
                     CASE WHEN kind='file' THEN length(content)-length(replace(content,char(10),''))+1 END,
-                    pinned, sync
+                    pinned, sync, created
                FROM items WHERE (?1 IS NULL OR history_category(category,kind,content)=?1) AND content LIKE ?2 ESCAPE '\\'
               ORDER BY pinned DESC, created DESC LIMIT ?3",
         )?;
@@ -217,6 +236,7 @@ impl Store {
                     None
                 },
                 copied_at: r.get(5)?,
+                activity_at: r.get(11)?,
                 source_app: r.get(6)?,
                 size_bytes: r.get(7)?,
                 file_count: r.get(8)?,
@@ -559,6 +579,33 @@ mod tests {
         assert_eq!(item.size_bytes, Some(8));
         drop(s);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reclassifies_clips_copied_after_the_old_viva_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clipboard.db");
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert(text("git@example.com:team/project.git", "text"))
+            .unwrap();
+        store
+            .upsert(text("go: downloading example.com/module v1.2.3", "text"))
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM kv WHERE key='cpui_terminal_and_git_categories'",
+                [],
+            )
+            .unwrap();
+        store.set_kv("terminal_and_git_categories", "1").unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.list(Some("link"), "", 10).unwrap().len(), 1);
+        assert_eq!(store.list(Some("code"), "", 10).unwrap().len(), 1);
     }
 
     #[test]

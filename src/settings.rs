@@ -84,7 +84,7 @@ fn clean_font(s: &str) -> String {
         .to_string()
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     /// Global shortcut accelerator, e.g. "Super+Shift+V".
@@ -94,6 +94,7 @@ pub struct Settings {
     pub s3: S3Config,
     pub sync: SyncConfig,
     pub appearance: Appearance,
+    pub disable_auto_update_check: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -115,6 +116,7 @@ impl Default for Settings {
             s3: S3Config::default(),
             sync: SyncConfig::default(),
             appearance: Appearance::default(),
+            disable_auto_update_check: false,
             extra: BTreeMap::new(),
         }
     }
@@ -141,13 +143,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_go_settings_with_null_categories_and_preserves_extra_values() {
+    fn reads_go_settings_with_null_categories_and_auto_update_preference() {
         let stored = r#"{"hotkey":"Control+Shift+K","max_items":500,"sync":{"categories":null},"disable_auto_update_check":true}"#;
         let settings: Settings = serde_json::from_str(stored).unwrap();
         let settings = settings.sanitized();
         assert_eq!(settings.hotkey, "Control+Shift+K");
         assert_eq!(settings.max_items, 500);
         assert!(settings.sync.categories.is_empty());
+        assert!(settings.disable_auto_update_check);
         assert_eq!(
             serde_json::to_value(settings).unwrap()["disable_auto_update_check"],
             true

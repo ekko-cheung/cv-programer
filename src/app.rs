@@ -16,11 +16,13 @@ use crate::{
     clipboard_metadata,
     desktop::{self, Desktop, PasteTarget},
     panel::{self, Panel},
-    s3,
+    panel_preview, s3,
     settings::{self, Appearance, Settings},
     settings_view::{self, SettingsView},
     store::Store,
-    syncer, watcher,
+    syncer,
+    updates::{self, Updates},
+    watcher,
 };
 
 pub struct AppState {
@@ -99,6 +101,9 @@ impl AppState {
 
 pub enum Event {
     HistoryChanged,
+    Update(updates::Outcome),
+    Preview(uuid::Uuid, Result<panel_preview::Content, String>),
+    Thumbnails(Vec<(i64, String, Option<Bitmap>)>),
     Hotkey(u32),
     TogglePanel,
     Settings,
@@ -142,6 +147,7 @@ pub struct DesktopApp {
     settings: Option<SettingsView>,
     target: Option<PasteTarget>,
     panel_error: Option<String>,
+    updates: Updates,
 }
 
 fn panel_window() -> Window {
@@ -181,6 +187,7 @@ impl DesktopApp {
             settings: None,
             target: None,
             panel_error: None,
+            updates: Updates::new(),
         }
     }
 
@@ -206,9 +213,11 @@ impl DesktopApp {
         syncer::spawn(self.state.clone(), events.clone());
         self.desktop = Some(desktop);
         self.events = Some(events);
+        self.check_updates(false);
     }
 
     fn show_settings(&mut self, app: &mut AppControl<'_>) {
+        self.check_updates(false);
         app.close_window(panel_window());
         if app.windows().contains(&settings_window()) {
             app.focus_window(settings_window());
@@ -233,6 +242,7 @@ impl DesktopApp {
             app.close_window(panel_window());
             return;
         }
+        self.check_updates(false);
         self.target = PasteTarget::capture();
         let appearance = self.state.settings.lock().unwrap().appearance.clone();
         self.panel = Panel::new(appearance.clone(), self.panel_error.clone());
@@ -252,6 +262,18 @@ impl DesktopApp {
         match action {
             panel::Action::Close => ui.close_window(),
             panel::Action::Settings => self.events.as_ref().unwrap().send(Event::Settings),
+            panel::Action::Preview(id) => {
+                if let Some(request) = self.panel.open_preview(ui, id) {
+                    let state = self.state.clone();
+                    let events = self.events.as_ref().unwrap().clone();
+                    std::thread::spawn(move || {
+                        events.send(Event::Preview(
+                            request,
+                            panel_preview::load(&state.store, id),
+                        ))
+                    });
+                }
+            }
             panel::Action::Paste(id) => {
                 let sequence = self.state.write_clipboard(id)?;
                 ui.close_window();
@@ -334,6 +356,25 @@ impl DesktopApp {
                     events.send(Event::SyncFinished(result));
                 });
             }
+            settings_view::Action::Update(action) => match action {
+                updates::Action::Check => self.check_updates(true),
+                updates::Action::Download => {
+                    let work = self.updates.download();
+                    self.start_update(work);
+                }
+                updates::Action::Install => {
+                    if view.form == *self.state.settings.lock().unwrap()
+                        && view.secret.is_empty()
+                        && !view.credential_busy
+                    {
+                        let work = self.updates.install();
+                        self.start_update(work);
+                    }
+                }
+                updates::Action::Releases => {
+                    updates::view_releases().map_err(|error| error.to_string())?
+                }
+            },
             settings_view::Action::Clear(keep_pinned) => {
                 let _images = self.state.images.lock().unwrap();
                 self.state
@@ -347,9 +388,56 @@ impl DesktopApp {
         Ok(())
     }
 
+    fn check_updates(&mut self, manual: bool) {
+        if manual
+            || !self
+                .state
+                .settings
+                .lock()
+                .unwrap()
+                .disable_auto_update_check
+        {
+            let work = self.updates.check(manual);
+            self.start_update(work);
+        }
+    }
+
+    fn start_update(&self, work: Option<impl FnOnce() -> updates::Outcome + Send + 'static>) {
+        if let Some(work) = work {
+            let events = self.events.as_ref().unwrap().clone();
+            std::thread::spawn(move || events.send(Event::Update(work())));
+        }
+    }
+
     fn handle(&mut self, app: &mut AppControl<'_>, event: Event) {
         match event {
             Event::HistoryChanged => self.panel.invalidate(),
+            Event::Preview(request, result) => {
+                if let Some(preview) = &mut self.panel.preview {
+                    preview.complete(request, result);
+                }
+            }
+            Event::Update(outcome) => {
+                let notify = matches!(outcome, updates::Outcome::Checked(true, Ok(Some(_))));
+                if self.updates.complete(outcome) {
+                    app.quit();
+                } else if notify
+                    && !self
+                        .state
+                        .settings
+                        .lock()
+                        .unwrap()
+                        .disable_auto_update_check
+                    && let Some(message) = self.updates.take_notification()
+                {
+                    updates::notify(&message);
+                }
+            }
+            Event::Thumbnails(images) => {
+                for (id, path, bitmap) in images {
+                    self.panel.thumbnail_loaded(id, &path, bitmap);
+                }
+            }
             Event::Hotkey(id) => {
                 if self
                     .desktop
@@ -457,15 +545,34 @@ impl App for DesktopApp {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == panel_window() {
-            if let Some(action) = self.panel.render(ui, &self.state.store) {
+            if let Some(action) = self
+                .panel
+                .render(ui, &self.state.store, self.updates.available())
+            {
                 if let Err(error) = self.panel_action(ui, action) {
                     self.panel.notice = Some(error);
                 }
                 self.events.as_ref().unwrap().waker.wake();
             }
+            let requests = self.panel.take_thumbnail_requests();
+            if !requests.is_empty() {
+                let events = self.events.as_ref().unwrap().clone();
+                std::thread::spawn(move || {
+                    events.send(Event::Thumbnails(
+                        requests
+                            .into_iter()
+                            .map(|(id, path)| {
+                                let bitmap = panel_preview::bitmap(&path, 72, 68);
+                                (id, path, bitmap)
+                            })
+                            .collect(),
+                    ));
+                });
+            }
         } else if let Some(view) = &mut self.settings {
             let status = self.state.sync_status.lock().unwrap().clone();
-            if let Some(action) = view.render(ui, &status) {
+            let saved = self.state.settings.lock().unwrap().clone();
+            if let Some(action) = view.render(ui, &status, &self.updates, &saved) {
                 if let Err(error) = self.settings_action(action) {
                     self.settings.as_mut().unwrap().notice = Some(error);
                 }

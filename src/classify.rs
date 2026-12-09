@@ -10,7 +10,32 @@ pub const LINK: &str = "link";
 
 fn url_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(https?|ftp)://\S+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^(https?|ftp|ssh|git)://\S+$").unwrap())
+}
+
+pub fn is_terminal_output(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(
+        r"(?m)^[ \t]*(?:go: (?:downloading|finding|extracting|updates to|module|build|test|cannot|no required module)\b|(?:npm (?:ERR!|WARN|notice)|remote: (?:Enumerating|Counting|Compressing)|Receiving objects:|Resolving deltas:)|(?:\$ |PS [^\r\n>]*>\s*)(?:go|git|npm|pnpm|yarn|cargo|python[23]?|pip[23]?|docker|kubectl|cd|ls)\b)"
+    ).unwrap()).is_match(text)
+}
+
+pub fn special_category(text: &str) -> Option<&'static str> {
+    static GIT: OnceLock<Regex> = OnceLock::new();
+    let text = text.trim();
+    if url_re().is_match(text)
+        || GIT
+            .get_or_init(|| {
+                Regex::new(r"^git@(?:[[:alnum:]_.-]+|\[[[:xdigit:]:]+\]):[^\s:]+$").unwrap()
+            })
+            .is_match(text)
+    {
+        Some(LINK)
+    } else if is_terminal_output(text) {
+        Some(CODE)
+    } else {
+        None
+    }
 }
 
 fn kw_re() -> &'static Regex {
@@ -25,8 +50,8 @@ fn kw_re() -> &'static Regex {
 
 pub fn classify_text(s: &str) -> &'static str {
     let t = s.trim();
-    if url_re().is_match(t) {
-        return LINK;
+    if let Some(category) = special_category(t) {
+        return category;
     }
     if looks_like_code(t) {
         return CODE;

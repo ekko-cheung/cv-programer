@@ -3,6 +3,7 @@ name: Rust desktop
 on:
   push:
     branches: ['**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -17,21 +18,23 @@ jobs:
         include:
           - runner: macos-15
             target: aarch64-apple-darwin
-            format: dmg
-            extension: dmg
+            format: app,dmg
+            archive: darwin-arm64
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-            format: dmg
-            extension: dmg
+            format: app,dmg
+            archive: darwin-amd64
           - runner: windows-2025
             target: x86_64-pc-windows-msvc
             format: nsis
-            extension: exe
+            archive: windows-amd64
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -39,14 +42,94 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - run: cargo test --locked --target ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - if: github.event_name == 'workflow_dispatch'
+      - name: Build application
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.VIVA_UPDATE_PUBLIC_KEY }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | python -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "The tag must match the Cargo package version."; exit 1; }
+            [[ -z "$UPDATE_PUBLIC_KEY" || "$UPDATE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "Invalid update public key."; exit 1; }
+            export CV_PROGRAMER_UPDATE_PUBLIC_KEY="$UPDATE_PUBLIC_KEY"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
+      - if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         run: cargo install cargo-packager --version 0.11.8 --locked
-      - if: github.event_name == 'workflow_dispatch'
-        run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.format }} --binaries-dir target/${{ matrix.target }}/release --out-dir dist
-      - if: github.event_name == 'workflow_dispatch'
+      - name: Locate or install NSIS
+        if: runner.os == 'Windows' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        run: |
+          if (Get-Command makensis.exe -ErrorAction SilentlyContinue) { exit 0 }
+          $directories = @("${env:ProgramFiles(x86)}\NSIS", "$env:ProgramFiles\NSIS")
+          $directory = $directories | Where-Object { Test-Path (Join-Path $_ 'makensis.exe') } | Select-Object -First 1
+          if (-not $directory) {
+            choco install nsis --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $directory = $directories | Where-Object { Test-Path (Join-Path $_ 'makensis.exe') } | Select-Object -First 1
+          }
+          if (-not $directory) { throw "Could not locate makensis.exe" }
+          $directory >> $env:GITHUB_PATH
+      - name: Package installers and updater assets
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.format }} --binaries-dir target/${{ matrix.target }}/release --out-dir dist
+          mkdir release-assets
+          name="cv-programer-$APP_VERSION-$ARCHIVE"
+          shopt -s nullglob
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            installers=(dist/*.dmg)
+            [[ ${#installers[@]} == 1 ]]
+            cp "${installers[0]}" "release-assets/$name.dmg"
+            codesign --force --sign - "dist/CV Programer.app"
+            codesign --verify --deep --strict "dist/CV Programer.app"
+            (cd dist && zip -qr "../release-assets/$name.zip" "CV Programer.app")
+          else
+            installers=(dist/*.exe)
+            [[ ${#installers[@]} == 1 ]]
+            cp "${installers[0]}" "release-assets/$name-setup.exe"
+          fi
+      - if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: cv-programer-${{ matrix.target }}
-          path: dist/**/*.${{ matrix.extension }}
+          path: release-assets/*
           if-no-files-found: error
+
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cv-programer-*
+          merge-multiple: true
+          path: release-assets
+      - name: Sign and verify the update feed
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.VIVA_UPDATE_PUBLIC_KEY }}
+          VIVA_UPDATE_KEY: ${{ secrets.VIVA_UPDATE_KEY }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASES_URL: ${{ github.server_url }}/${{ github.repository }}/releases
+        run: python3 .github/scripts/sign-update-feed.py release-assets
+      - name: Upload installers to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            [[ "$draft" == "true" ]] || { echo "This release is already published."; exit 1; }
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" release-assets/* --draft --verify-tag --title "CV Programer $RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
+          fi

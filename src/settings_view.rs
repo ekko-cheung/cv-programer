@@ -3,6 +3,7 @@ use cpui::{Key, KeyCode, Shortcut, Ui};
 use crate::{
     settings::{MAX_ITEMS, MIN_ITEMS, SYNC_CATEGORIES, Settings},
     syncer,
+    updates::{self, Updates},
 };
 
 pub enum Action {
@@ -11,6 +12,7 @@ pub enum Action {
     RemoveSecret,
     Sync,
     Clear(bool),
+    Update(updates::Action),
 }
 
 pub struct SettingsView {
@@ -40,7 +42,13 @@ impl SettingsView {
         }
     }
 
-    pub fn render(&mut self, ui: &mut Ui<'_>, status: &syncer::Status) -> Option<Action> {
+    pub fn render(
+        &mut self,
+        ui: &mut Ui<'_>,
+        status: &syncer::Status,
+        updates: &Updates,
+        saved: &Settings,
+    ) -> Option<Action> {
         if self.recording {
             if ui.take_key(Key::Escape) {
                 self.recording = false;
@@ -58,214 +66,271 @@ impl SettingsView {
         }
 
         let mut action = None;
-        ui.column().fill().p(18).gap(12).children(|ui| {
-            ui.heading("Settings");
-            ui.scroll().w_fill().h_fill().gap(14).pr(8).children(|ui| {
-                ui.card().w_fill().gap(8).children(|ui| {
-                    ui.heading("General");
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.text("Open clipboard panel");
-                            let label = if self.recording {
-                                "Press shortcut…"
-                            } else {
-                                &self.form.hotkey
-                            };
-                            if ui.button(label).clicked() {
-                                self.recording = !self.recording;
-                            }
-                        });
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.text("History size");
-                            ui.number_input(&mut self.form.max_items, MIN_ITEMS..=MAX_ITEMS)
-                                .w(130)
-                                .aria_label("History size");
-                        });
-                });
-
-                ui.card().w_fill().gap(8).children(|ui| {
-                    ui.heading("Appearance");
-                    ui.checkbox(&mut self.form.appearance.glass, "Glass effect");
-                    ui.row().w_fill().items_center().gap(10).children(|ui| {
-                        ui.text(format_args!(
-                            "Glass opacity {}%",
-                            self.form.appearance.glass_opacity
-                        ));
-                        ui.slider(&mut self.form.appearance.glass_opacity, 30..=95)
-                            .step(1)
-                            .aria_label("Glass opacity")
-                            .disabled(!self.form.appearance.glass);
+        ui.column()
+            .fill()
+            .p(18)
+            .gap(12)
+            .disabled(updates.installing)
+            .children(|ui| {
+                ui.heading("Settings");
+                ui.scroll().w_fill().h_fill().gap(14).pr(8).children(|ui| {
+                    ui.card().w_fill().gap(8).children(|ui| {
+                        ui.heading("General");
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text("Open clipboard panel");
+                                let label = if self.recording {
+                                    "Press shortcut…"
+                                } else {
+                                    &self.form.hotkey
+                                };
+                                if ui.button(label).clicked() {
+                                    self.recording = !self.recording;
+                                }
+                            });
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text("History size");
+                                ui.number_input(&mut self.form.max_items, MIN_ITEMS..=MAX_ITEMS)
+                                    .w(130)
+                                    .aria_label("History size");
+                            });
                     });
-                    field(
-                        ui,
-                        "Interface font",
-                        &mut self.form.appearance.font_ui,
-                        "System default",
-                    );
-                    field(
-                        ui,
-                        "Code font",
-                        &mut self.form.appearance.font_mono,
-                        "System monospace",
-                    );
-                });
 
-                ui.card().w_fill().gap(8).children(|ui| {
-                    ui.heading("S3 storage");
-                    field(
-                        ui,
-                        "Endpoint",
-                        &mut self.form.s3.endpoint,
-                        "Blank for AWS S3",
-                    );
-                    field(ui, "Region", &mut self.form.s3.region, "us-east-1");
-                    field(ui, "Bucket", &mut self.form.s3.bucket, "");
-                    field(ui, "Path prefix", &mut self.form.s3.prefix, "cv-programer/");
-                    field(ui, "Access key ID", &mut self.form.s3.access_key, "");
-                    ui.text("Secret access key");
-                    ui.text_input(&mut self.secret)
-                        .w_fill()
-                        .password()
-                        .aria_label("Secret access key")
-                        .placeholder(if self.has_secret {
-                            "Stored in system credentials"
-                        } else {
-                            "Enter secret key"
+                    ui.card().w_fill().gap(8).children(|ui| {
+                        ui.heading("Appearance");
+                        ui.checkbox(&mut self.form.appearance.glass, "Glass effect");
+                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                            ui.text(format_args!(
+                                "Glass opacity {}%",
+                                self.form.appearance.glass_opacity
+                            ));
+                            ui.slider(&mut self.form.appearance.glass_opacity, 30..=95)
+                                .step(1)
+                                .aria_label("Glass opacity")
+                                .disabled(!self.form.appearance.glass);
                         });
-                    ui.checkbox(&mut self.form.s3.path_style, "Path-style URLs");
-                    ui.row().gap(8).children(|ui| {
-                        if ui
-                            .button(if self.testing {
-                                "Testing…"
-                            } else {
-                                "Test connection"
-                            })
-                            .disabled(self.testing || self.credential_busy)
-                            .clicked()
-                        {
-                            action = Some(Action::Test);
-                        }
-                        if self.has_secret
-                            && ui
-                                .button("Remove saved secret")
-                                .disabled(self.credential_busy)
-                                .clicked()
-                        {
-                            action = Some(Action::RemoveSecret);
-                        }
+                        field(
+                            ui,
+                            "Interface font",
+                            &mut self.form.appearance.font_ui,
+                            "System default",
+                        );
+                        field(
+                            ui,
+                            "Code font",
+                            &mut self.form.appearance.font_mono,
+                            "System monospace",
+                        );
                     });
-                });
 
-                ui.card().w_fill().gap(8).children(|ui| {
-                    ui.heading("Sync");
-                    ui.checkbox(&mut self.form.sync.enabled, "Enable sync");
-                    ui.text("Sync automatically");
-                    ui.row().gap(6).children(|ui| {
-                        for (id, label) in SYNC_CATEGORIES
-                            .into_iter()
-                            .zip(["Text", "Code", "Links", "Images"])
-                        {
-                            let selected =
-                                self.form.sync.categories.iter().any(|value| value == id);
+                    ui.card().w_fill().gap(8).children(|ui| {
+                        ui.heading("S3 storage");
+                        field(
+                            ui,
+                            "Endpoint",
+                            &mut self.form.s3.endpoint,
+                            "Blank for AWS S3",
+                        );
+                        field(ui, "Region", &mut self.form.s3.region, "us-east-1");
+                        field(ui, "Bucket", &mut self.form.s3.bucket, "");
+                        field(ui, "Path prefix", &mut self.form.s3.prefix, "cv-programer/");
+                        field(ui, "Access key ID", &mut self.form.s3.access_key, "");
+                        ui.text("Secret access key");
+                        ui.text_input(&mut self.secret)
+                            .w_fill()
+                            .password()
+                            .aria_label("Secret access key")
+                            .placeholder(if self.has_secret {
+                                "Stored in system credentials"
+                            } else {
+                                "Enter secret key"
+                            });
+                        ui.checkbox(&mut self.form.s3.path_style, "Path-style URLs");
+                        ui.row().gap(8).children(|ui| {
                             if ui
-                                .button(label)
-                                .small()
-                                .when(selected, |button| button.primary())
+                                .button(if self.testing {
+                                    "Testing…"
+                                } else {
+                                    "Test connection"
+                                })
+                                .disabled(self.testing || self.credential_busy)
                                 .clicked()
                             {
-                                if selected {
-                                    self.form.sync.categories.retain(|value| value != id);
-                                } else {
-                                    self.form.sync.categories.push(id.into());
+                                action = Some(Action::Test);
+                            }
+                            if self.has_secret
+                                && ui
+                                    .button("Remove saved secret")
+                                    .disabled(self.credential_busy)
+                                    .clicked()
+                            {
+                                action = Some(Action::RemoveSecret);
+                            }
+                        });
+                    });
+
+                    ui.card().w_fill().gap(8).children(|ui| {
+                        ui.heading("Sync");
+                        ui.checkbox(&mut self.form.sync.enabled, "Enable sync");
+                        ui.text("Sync automatically");
+                        ui.row().gap(6).children(|ui| {
+                            for (id, label) in SYNC_CATEGORIES
+                                .into_iter()
+                                .zip(["Text", "Code", "Links", "Images"])
+                            {
+                                let selected =
+                                    self.form.sync.categories.iter().any(|value| value == id);
+                                if ui
+                                    .button(label)
+                                    .small()
+                                    .when(selected, |button| button.primary())
+                                    .clicked()
+                                {
+                                    if selected {
+                                        self.form.sync.categories.retain(|value| value != id);
+                                    } else {
+                                        self.form.sync.categories.push(id.into());
+                                    }
                                 }
                             }
+                        });
+                        ui.text("File lists stay on this device.").muted();
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text("Check every (seconds)");
+                                ui.number_input(&mut self.form.sync.interval_secs, 60..=3600)
+                                    .step(60)
+                                    .w(130)
+                                    .aria_label("Sync interval in seconds");
+                            });
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text("Skip images larger than (MB)");
+                                ui.number_input(&mut self.form.sync.max_blob_mb, 1..=100)
+                                    .w(130)
+                                    .aria_label("Maximum image size in MB");
+                            });
+                        ui.text(sync_status(status)).muted();
+                        if ui
+                            .button(if self.syncing {
+                                "Syncing…"
+                            } else {
+                                "Sync now"
+                            })
+                            .disabled(
+                                self.syncing || !self.form.sync.enabled || self.credential_busy,
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::Sync);
                         }
                     });
-                    ui.text("File lists stay on this device.").muted();
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.text("Check every (seconds)");
-                            ui.number_input(&mut self.form.sync.interval_secs, 60..=3600)
-                                .step(60)
-                                .w(130)
-                                .aria_label("Sync interval in seconds");
-                        });
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .children(|ui| {
-                            ui.text("Skip images larger than (MB)");
-                            ui.number_input(&mut self.form.sync.max_blob_mb, 1..=100)
-                                .w(130)
-                                .aria_label("Maximum image size in MB");
-                        });
-                    ui.text(sync_status(status)).muted();
-                    if ui
-                        .button(if self.syncing {
-                            "Syncing…"
-                        } else {
-                            "Sync now"
-                        })
-                        .disabled(self.syncing || !self.form.sync.enabled || self.credential_busy)
-                        .clicked()
-                    {
-                        action = Some(Action::Sync);
-                    }
-                });
 
-                ui.card().w_fill().gap(8).children(|ui| {
-                    ui.heading("Data");
-                    ui.text("Clear history on this device");
-                    if self.confirm_clear {
-                        ui.row().gap(8).children(|ui| {
-                            if ui.button("Keep pinned").clicked() {
-                                action = Some(Action::Clear(true));
-                                self.confirm_clear = false;
+                    ui.card().w_fill().gap(8).children(|ui| {
+                        ui.heading("Software updates");
+                        ui.text(concat!("Installed version ", env!("CARGO_PKG_VERSION")))
+                            .muted();
+                        if updates.configured() {
+                            let mut automatic = !self.form.disable_auto_update_check;
+                            ui.checkbox(&mut automatic, "Check automatically");
+                            self.form.disable_auto_update_check = !automatic;
+                        }
+                        if !updates.message.is_empty() {
+                            ui.text(&updates.message).w_fill().muted();
+                        }
+                        let unsaved =
+                            &self.form != saved || !self.secret.is_empty() || self.credential_busy;
+                        ui.row().gap(6).children(|ui| {
+                            if ui
+                                .button("Check for updates")
+                                .small()
+                                .disabled(!updates.configured() || updates.busy)
+                                .clicked()
+                            {
+                                action = Some(Action::Update(updates::Action::Check));
                             }
-                            if ui.button("Delete all").danger().clicked() {
-                                action = Some(Action::Clear(false));
-                                self.confirm_clear = false;
+                            if updates.ready() {
+                                if ui
+                                    .button("Restart to install")
+                                    .small()
+                                    .disabled(updates.busy || unsaved)
+                                    .clicked()
+                                {
+                                    action = Some(Action::Update(updates::Action::Install));
+                                }
+                            } else if updates.available()
+                                && ui
+                                    .button("Download update")
+                                    .small()
+                                    .disabled(updates.busy)
+                                    .clicked()
+                            {
+                                action = Some(Action::Update(updates::Action::Download));
                             }
-                            if ui.button("Cancel").clicked() {
-                                self.confirm_clear = false;
+                            if ui.button("View releases").small().clicked() {
+                                action = Some(Action::Update(updates::Action::Releases));
                             }
                         });
-                    } else if ui.button("Clear…").clicked() {
-                        self.confirm_clear = true;
-                    }
+                        if updates.ready() && unsaved {
+                            ui.text("Save your settings before restarting.").muted();
+                        }
+                    });
+
+                    ui.card().w_fill().gap(8).children(|ui| {
+                        ui.heading("Data");
+                        ui.text("Clear history on this device");
+                        if self.confirm_clear {
+                            ui.row().gap(8).children(|ui| {
+                                if ui.button("Keep pinned").clicked() {
+                                    action = Some(Action::Clear(true));
+                                    self.confirm_clear = false;
+                                }
+                                if ui.button("Delete all").danger().clicked() {
+                                    action = Some(Action::Clear(false));
+                                    self.confirm_clear = false;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_clear = false;
+                                }
+                            });
+                        } else if ui.button("Clear…").clicked() {
+                            self.confirm_clear = true;
+                        }
+                    });
                 });
+                ui.separator();
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text(self.notice.as_deref().unwrap_or(""))
+                            .w_fill()
+                            .line_clamp(3);
+                        if ui
+                            .button("Save")
+                            .primary()
+                            .disabled(self.credential_busy || self.recording)
+                            .clicked()
+                        {
+                            action = Some(Action::Save);
+                        }
+                    });
             });
-            ui.separator();
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .children(|ui| {
-                    ui.text(self.notice.as_deref().unwrap_or(""))
-                        .w_fill()
-                        .line_clamp(3);
-                    if ui
-                        .button("Save")
-                        .primary()
-                        .disabled(self.credential_busy || self.recording)
-                        .clicked()
-                    {
-                        action = Some(Action::Save);
-                    }
-                });
-        });
         action
     }
 }
@@ -358,7 +423,16 @@ mod tests {
         struct TestSettings(SettingsView);
         impl cpui::App for TestSettings {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                assert!(self.0.render(ui, &syncer::Status::default()).is_none());
+                assert!(
+                    self.0
+                        .render(
+                            ui,
+                            &syncer::Status::default(),
+                            &Updates::new(),
+                            &Settings::default()
+                        )
+                        .is_none()
+                );
             }
         }
         let mut app = TestSettings(SettingsView::new(Settings::default()));

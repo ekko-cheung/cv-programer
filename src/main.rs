@@ -5,11 +5,13 @@ mod classify;
 mod clipboard_metadata;
 mod desktop;
 mod panel;
+mod panel_preview;
 mod s3;
 mod settings;
 mod settings_view;
 mod store;
 mod syncer;
+mod updates;
 mod watcher;
 
 use app::AppState;
