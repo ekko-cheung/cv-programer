@@ -1,54 +1,42 @@
 # CV Programer
 
-CV Programer is a Go and Viva desktop clipboard manager for macOS and Windows. It saves text, code, links, images, and file lists. History stays local unless you configure S3 sync.
+CV Programer is a Rust and CPUI clipboard manager for macOS 13+ and Windows 10+. It records text, code, links, images, and file lists locally. S3 sync is optional.
 
 ## Run and build
 
-Install Go 1.26 or newer. Use Go 1.26 for releases targeting macOS 12, as the release workflow does. macOS builds require Xcode Command Line Tools. Windows installers require NSIS.
+Install stable Rust. macOS builds require the Xcode Command Line Tools. Windows builds use the MSVC Rust target and Visual Studio C++ Build Tools.
 
 ```sh
-go run .
-go vet ./...
-go tool viva vet
-go test ./... -count=1
+cargo run --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
+
+The app runs in the tray. Choose **Show Clipboard** or press Cmd+Shift+V on macOS or Ctrl+Shift+V on Windows. Type to search, use Tab or Shift+Tab to change categories, and use the arrow keys to select an item. Enter pastes it back into the original app. F2 opens a preview from search, and Right or Space previews a result after navigating with the arrow keys. Cmd/Ctrl+F returns to search. Delete removes the selected result when search is out of focus. Cmd/Ctrl+P pins the selected item, Cmd/Ctrl+Backspace deletes it, and Cmd/Ctrl+1 through 9 paste from the first nine results. Escape closes the preview or panel. History is grouped under Pinned, Today, Yesterday, and Earlier. Related terminal clips appear together in the unfiltered list. **Pin window** keeps it open when focus moves elsewhere.
+
+If macOS blocks automatic paste, allow CV Programer under **System Settings → Privacy & Security → Accessibility**. The selected item is still copied to the system clipboard.
+
+## Data and sync
+
+The app uses the existing `com.cvprogramer.app` data directory under `~/Library/Application Support` on macOS or `%APPDATA%` on Windows. Quit an earlier copy of CV Programer before switching versions. For development, set `CV_PROGRAMER_DATA_DIR` to a test directory or a copy of existing data. This setting changes the SQLite and image location. S3 credentials still use the system credential store.
+
+Set the bucket and credentials under **Settings → S3 storage**, test the connection, and enable sync. File lists stay local. Other items sync by category or when individually marked for sync.
+
+## Installers
 
 ```sh
-go tool viva package --target darwin --arch arm64 --format dmg
-go tool viva package --target darwin --arch amd64 --format dmg
-go tool viva package --target windows --arch amd64 --format nsis
+cargo install cargo-packager --version 0.11.8 --locked
+cargo build --release --locked
+cargo packager --release --formats dmg --binaries-dir target/release --out-dir dist
 ```
 
-GitHub Actions runs the Go and Viva checks on macOS Apple Silicon, macOS Intel, and Windows x64 for pushes and pull requests to `main`. Push a `vX.Y.Z` tag to build both macOS DMGs and ZIPs and the Windows NSIS installer and attach them to a draft release. Run the workflow manually to download the installers as workflow artifacts.
+On Windows, use `--formats nsis`. On macOS, set `MACOSX_DEPLOYMENT_TARGET=13.0` for release builds. The **Rust desktop** GitHub Actions workflow checks macOS Apple Silicon, macOS Intel, and Windows x64. Run it manually to download installers as workflow artifacts.
 
 ## Software updates
 
-Install the first release with update support from GitHub Releases. From then on, the app checks for stable releases at startup. While it stays open, opening the clipboard panel or settings can trigger another check after 24 hours. In **Settings → Software updates**, you can turn off automatic checks, check manually, download a verified update and choose when to restart and install it. On macOS, run the installed app from a writable Applications folder.
+In **Settings → Software updates**, you can check for updates, download a verified installer, and choose when to restart. Signed builds check automatically at startup and can check again after 24 hours when you open the clipboard panel or Settings. Save changes to turn automatic checks off. On macOS, run the installed app from a writable Applications folder.
 
-To enable the update feed for releases, generate an Ed25519 key pair once:
+Install the first CPUI version manually from GitHub Releases. The CPUI version uses `latest-cpui.json` and its Ed25519 signature. The separate manifest keeps older Viva installations on their original feed, including on macOS 12.
 
-```sh
-go tool viva update-keygen -private update.key -public update.pub
-```
-
-Keep the private key backed up securely. Set the GitHub Actions repository secret `VIVA_UPDATE_KEY` to the contents of `update.key` and the repository variable `VIVA_UPDATE_PUBLIC_KEY` to the contents of `update.pub`. Tagged builds embed the public key. The workflow signs and verifies the feed, then attaches `latest.json` and `latest.json.sig` to the draft alongside the packages. Publish the draft as the latest stable release to make it available in the app. Keep using the same key for later releases so installed copies can verify them.
-
-Releases built without the update key settings still support manual installation. The macOS updater ZIPs use an ad hoc bundle signature. This workflow does not use Apple Developer ID signing or notarization.
-
-## Use the clipboard panel
-
-- On macOS, choose **Show Clipboard** from the menu bar or press **Cmd+Shift+V**.
-- On Windows, left-click the tray icon or press **Ctrl+Shift+V**.
-- Start typing to search. Use Cmd/Ctrl+F to return to search and Tab or Shift+Tab to change categories. Up and Down select a result. Right or Space previews the focused result, F2 opens a preview from search, Enter pastes, and Delete removes the focused item. Escape closes the preview or panel. Cmd/Ctrl+P pins the selected item, and Cmd/Ctrl+1 through 9 paste from the first nine results.
-- **Keep window on top** keeps the panel visible when it loses focus. Pinning a history item keeps it when older history is pruned.
-
-On macOS, allow CV Programer under **System Settings → Privacy & Security → Accessibility** to enable automatic paste. If automatic paste is unavailable, the selected item is still on the system clipboard.
-
-## Upgrade from 0.1.x
-
-Quit the previous version before opening the Viva build. The app opens the existing `clipboard.db` and reads the images in `blobs/` under:
-
-- macOS: `~/Library/Application Support/com.cvprogramer.app`
-- Windows: `%APPDATA%\com.cvprogramer.app`
-
-The app uses the same Keychain or Credential Manager entry for the S3 secret. macOS uses a solid light or dark panel. Windows offers Acrylic where the system supports it.
+For tagged builds, reuse the existing GitHub Actions variable `VIVA_UPDATE_PUBLIC_KEY` and secret `VIVA_UPDATE_KEY`. The tag must match the Cargo version. CI builds both macOS DMGs and signed ZIPs and the Windows NSIS installer, verifies the update feed with the embedded public key, and publishes the tag as the latest stable release after all build and test jobs pass. Builds without the signing settings use manual installation.

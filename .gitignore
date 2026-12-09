@@ -1,16 +1,10 @@
+/target/
+/dist/
 .DS_Store
-/build/
-/cv-programer
-/cv-programer.exe
-/release_build.go
 /update.key
 .env
 .env.*
 !.env.example
 
-# Generated files from earlier builds in an existing checkout.
-node_modules/
-/.svelte-kit/
-/package/
-/src-tauri/target/
-/src-tauri/gen/
+# Local archives from older releases.
+/build/
