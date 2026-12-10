@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::Path,
     sync::{
@@ -19,7 +20,7 @@ use crate::{
     panel_preview, s3,
     settings::{self, Appearance, Settings},
     settings_view::{self, SettingsView},
-    store::Store,
+    store::{DeletedItem, Store},
     syncer,
     updates::{self, Updates},
     watcher,
@@ -104,6 +105,7 @@ pub enum Event {
     Update(updates::Outcome),
     Preview(uuid::Uuid, Result<panel_preview::Content, String>),
     Thumbnails(Vec<(i64, String, Option<Bitmap>)>),
+    FinalizeDelete(uuid::Uuid),
     Hotkey(u32),
     TogglePanel,
     Settings,
@@ -148,6 +150,7 @@ pub struct DesktopApp {
     target: Option<PasteTarget>,
     panel_error: Option<String>,
     updates: Updates,
+    pending_deletes: HashMap<uuid::Uuid, DeletedItem>,
 }
 
 fn panel_window() -> Window {
@@ -188,6 +191,7 @@ impl DesktopApp {
             target: None,
             panel_error: None,
             updates: Updates::new(),
+            pending_deletes: HashMap::new(),
         }
     }
 
@@ -299,12 +303,33 @@ impl DesktopApp {
             }
             panel::Action::Delete(id) => {
                 let _images = self.state.images.lock().unwrap();
-                self.state
+                let deleted = self
+                    .state
                     .store
                     .delete(id)
                     .map_err(|error| error.to_string())?;
+                if let Some(deleted) = deleted {
+                    let undo_id = uuid::Uuid::new_v4();
+                    self.pending_deletes.insert(undo_id, deleted);
+                    self.panel.show_undo(undo_id, "Item deleted".into());
+                    self.events
+                        .as_ref()
+                        .unwrap()
+                        .later(Event::FinalizeDelete(undo_id), Duration::from_secs(6));
+                }
                 self.state.sync_dirty.store(true, Ordering::Relaxed);
                 self.panel.invalidate();
+            }
+            panel::Action::UndoDelete(undo_id) => {
+                let _images = self.state.images.lock().unwrap();
+                if let Some(deleted) = self.pending_deletes.remove(&undo_id) {
+                    self.state
+                        .store
+                        .restore_deleted(&deleted)
+                        .map_err(|error| error.to_string())?;
+                    self.state.sync_dirty.store(true, Ordering::Relaxed);
+                    self.panel.invalidate();
+                }
             }
         }
         Ok(())
@@ -436,6 +461,15 @@ impl DesktopApp {
             Event::Thumbnails(images) => {
                 for (id, path, bitmap) in images {
                     self.panel.thumbnail_loaded(id, &path, bitmap);
+                }
+            }
+            Event::FinalizeDelete(undo_id) => {
+                self.panel.clear_undo(undo_id);
+                let _images = self.state.images.lock().unwrap();
+                if let Some(deleted) = self.pending_deletes.remove(&undo_id)
+                    && let Err(error) = self.state.store.finalize_deleted(deleted)
+                {
+                    eprintln!("Could not remove deleted image: {error}");
                 }
             }
             Event::Hotkey(id) => {

@@ -20,6 +20,39 @@ pub fn is_terminal_output(text: &str) -> bool {
     ).unwrap()).is_match(text)
 }
 
+pub fn is_command(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*(?:\$ |# |PS [^\r\n>]*>\s*)?(?:rustup|cargo|npm|npx|pnpm|yarn|bun|git|docker|kubectl|python[23]?|pip[23]?|go|make|cmake|curl|wget|ssh|ssh-keygen|brew|apt|ls|cd|cat|grep|find|rg|tree|chmod|chown|sudo|export|echo|mkdir|touch|tar|zip|unzip)\b",
+        )
+        .unwrap()
+    })
+    .is_match(text)
+}
+
+pub fn is_hash_or_id(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:0x)?(?:[0-9a-f]{7,64}|[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$")
+            .unwrap()
+    })
+    .is_match(text.trim())
+}
+
+pub fn is_path(text: &str) -> bool {
+    let value = text.trim();
+    value.starts_with('/')
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with("~/")
+        || (value.as_bytes().get(1) == Some(&b':')
+            && value
+                .as_bytes()
+                .get(2)
+                .is_some_and(|byte| matches!(byte, b'\\' | b'/')))
+}
+
 pub fn special_category(text: &str) -> Option<&'static str> {
     static GIT: OnceLock<Regex> = OnceLock::new();
     let text = text.trim();
@@ -32,6 +65,8 @@ pub fn special_category(text: &str) -> Option<&'static str> {
     {
         Some(LINK)
     } else if is_terminal_output(text) {
+        Some(CODE)
+    } else if is_command(text) || is_hash_or_id(text) || is_path(text) {
         Some(CODE)
     } else {
         None
@@ -117,5 +152,14 @@ mod tests {
             classify_text("Meeting moved to 3pm tomorrow, bring the notes."),
             TEXT
         );
+    }
+
+    #[test]
+    fn recognizes_commands_paths_hashes_and_ids() {
+        assert!(is_command("rustup component add rust-analyzer"));
+        assert!(is_path("~/Library/Application Support/app"));
+        assert!(is_hash_or_id("9a8b656"));
+        assert!(is_hash_or_id("2c10f305-65ba-4f11-a4f3-b96e2419e8b3"));
+        assert!(!is_command("Tree"));
     }
 }

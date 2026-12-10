@@ -50,6 +50,23 @@ pub struct NewItem {
     pub source_app: Option<String>,
 }
 
+pub struct DeletedItem {
+    id: i64,
+    uuid: String,
+    kind: String,
+    category: String,
+    preview: String,
+    content: String,
+    blob: Option<String>,
+    hash: String,
+    created: i64,
+    copied_at: Option<i64>,
+    source_app: Option<String>,
+    pinned: i64,
+    sync: i64,
+    synced: i64,
+}
+
 const PREVIEW_CHARS: usize = 300;
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -140,6 +157,17 @@ impl Store {
                 [],
             )?;
         }
+        if tx.execute(
+            "INSERT OR IGNORE INTO kv VALUES ('cpui_commands_hashes_paths', '1')",
+            [],
+        )? == 1
+        {
+            tx.execute(
+                "UPDATE items SET category=COALESCE(special_clip_category(content), category)
+                 WHERE kind='text' AND category IN ('text','code')",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -217,14 +245,21 @@ impl Store {
                 .replace('_', "\\_")
         );
         let mut st = c.prepare(
-            "SELECT id, kind, history_category(category,kind,content), preview, hash, COALESCE(copied_at,created), source_app,
+            "SELECT id, kind, history_category(category,kind,content),
+                    CASE WHEN ?4='' THEN preview
+                         WHEN instr(lower(content),lower(?4))>0 THEN
+                             (CASE WHEN instr(lower(content),lower(?4))>61 THEN '…' ELSE '' END)
+                             || substr(content,MAX(1,instr(lower(content),lower(?4))-60),MAX(220,length(?4)+120))
+                             || (CASE WHEN instr(lower(content),lower(?4))+length(?4)+60<length(content) THEN '…' ELSE '' END)
+                         ELSE preview END,
+                    hash, COALESCE(copied_at,created), source_app,
                     CASE WHEN kind='text' THEN length(CAST(content AS BLOB)) END,
                     CASE WHEN kind='file' THEN length(content)-length(replace(content,char(10),''))+1 END,
                     pinned, sync, created
                FROM items WHERE (?1 IS NULL OR history_category(category,kind,content)=?1) AND content LIKE ?2 ESCAPE '\\'
               ORDER BY pinned DESC, created DESC LIMIT ?3",
         )?;
-        let rows = st.query_map(params![category, like, limit], |r| {
+        let rows = st.query_map(params![category, like, limit, query], |r| {
             Ok(Item {
                 id: r.get(0)?,
                 kind: r.get(1)?,
@@ -288,25 +323,112 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
+    pub fn delete(&self, id: i64) -> rusqlite::Result<Option<DeletedItem>> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
-        let row: Option<(String, i64, String)> = tx
-            .query_row("SELECT CASE WHEN kind='image' THEN hash ELSE '' END, synced, uuid FROM items WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        let row: Option<DeletedItem> = tx
+            .query_row(
+                "SELECT id, uuid, kind, category, preview, content, blob, hash, created,
+                        copied_at, source_app, pinned, sync, synced
+                   FROM items WHERE id=?1",
+                [id],
+                |row| {
+                    Ok(DeletedItem {
+                        id: row.get(0)?,
+                        uuid: row.get(1)?,
+                        kind: row.get(2)?,
+                        category: row.get(3)?,
+                        preview: row.get(4)?,
+                        content: row.get(5)?,
+                        blob: row.get(6)?,
+                        hash: row.get(7)?,
+                        created: row.get(8)?,
+                        copied_at: row.get(9)?,
+                        source_app: row.get(10)?,
+                        pinned: row.get(11)?,
+                        sync: row.get(12)?,
+                        synced: row.get(13)?,
+                    })
+                },
+            )
             .optional()?;
-        let Some((blob, synced, uuid)) = row else {
-            return Ok(());
+        let Some(item) = row else {
+            return Ok(None);
         };
-        if synced == 1 {
+        if item.synced == 1 {
             // Tell the bucket (and other devices) about the deletion on the next sync.
             tx.execute(
                 "INSERT OR IGNORE INTO pending_deletes(uuid) VALUES(?1)",
-                [uuid],
+                [&item.uuid],
             )?;
         }
         tx.execute("DELETE FROM items WHERE id=?1", [id])?;
         tx.commit()?;
-        self.remove_blob(&blob);
+        Ok(Some(item))
+    }
+
+    pub fn restore_deleted(&self, item: &DeletedItem) -> rusqlite::Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let already_restored: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE uuid=?1 OR hash=?2)",
+            params![item.uuid, item.hash],
+            |row| row.get(0),
+        )?;
+        if already_restored {
+            tx.execute("DELETE FROM pending_deletes WHERE uuid=?1", [&item.uuid])?;
+            tx.commit()?;
+            return Ok(());
+        }
+        let id_is_free: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM items WHERE id=?1)",
+            [item.id],
+            |row| row.get(0),
+        )?;
+        let synced = item.synced == 1;
+        let sync = item.sync != 0 || synced;
+        let restored = if id_is_free {
+            tx.execute(
+                "INSERT INTO items(id,uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    item.id, item.uuid, item.kind, item.category, item.preview, item.content,
+                    item.blob, item.hash, item.created, item.copied_at, item.source_app,
+                    item.pinned, sync, if synced { 0 } else { item.synced },
+                ],
+            )?
+        } else {
+            tx.execute(
+                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    item.uuid, item.kind, item.category, item.preview, item.content,
+                    item.blob, item.hash, item.created, item.copied_at, item.source_app,
+                    item.pinned, sync, if synced { 0 } else { item.synced },
+                ],
+            )?
+        };
+        tx.execute("DELETE FROM pending_deletes WHERE uuid=?1", [&item.uuid])?;
+        if restored > 0 && synced {
+            tx.execute("DELETE FROM seen_remote WHERE uuid=?1", [&item.uuid])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finalize_deleted(&self, item: DeletedItem) -> rusqlite::Result<()> {
+        if item.kind == "image" {
+            let c = self.conn.lock().unwrap();
+            let referenced = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE hash=?1)",
+                [&item.hash],
+                |row| row.get::<_, bool>(0),
+            )?;
+            drop(c);
+            if !referenced {
+                self.remove_blob(&item.hash);
+            }
+        }
         Ok(())
     }
 

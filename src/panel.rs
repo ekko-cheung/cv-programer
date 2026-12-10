@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use cpui::{Bitmap, FontKind, IconName, Key, Shortcut, Ui};
+use cpui::{Bitmap, FontKind, IconName, Key, Scrollbar, Shortcut, Ui};
 
 use crate::{
-    classify::is_terminal_output,
+    classify::{is_command, is_hash_or_id, is_path, is_terminal_output},
     desktop,
     panel_preview::{self, Preview},
     settings::Appearance,
@@ -26,6 +26,7 @@ pub enum Action {
     Preview(i64),
     Flag(i64, &'static str, bool),
     Delete(i64),
+    UndoDelete(uuid::Uuid),
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +56,7 @@ pub struct Panel {
     pinned: bool,
     dirty: bool,
     pub notice: Option<String>,
+    undo: Option<(uuid::Uuid, String)>,
 }
 
 impl Panel {
@@ -131,6 +133,20 @@ impl Panel {
             .any(|item| item.id == id && item.blob.as_deref() == Some(path))
         {
             self.thumbnails.insert(id, bitmap);
+        }
+    }
+
+    pub fn show_undo(&mut self, id: uuid::Uuid, message: String) {
+        self.undo = Some((id, message));
+    }
+
+    pub fn clear_undo(&mut self, id: uuid::Uuid) {
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id)
+        {
+            self.undo = None;
         }
     }
 
@@ -270,6 +286,9 @@ impl Panel {
                         } else {
                             self.counts.get(*id).copied().unwrap_or(0)
                         };
+                        if count == 0 && index != 0 && index != self.category {
+                            continue;
+                        }
                         if ui
                             .button(format_args!("{label} {count}"))
                             .small()
@@ -298,6 +317,8 @@ impl Panel {
                         .list(self.rows.len())
                         .h_fill()
                         .estimated_row_height(49)
+                        .scrollbar(Scrollbar::Auto)
+                        .scrollbar_gutter()
                         .row_key(|index| match self.rows[index] {
                             Row::Section(label) => (0, label, 0),
                             Row::Terminal(id, _) => (1, "", id),
@@ -327,8 +348,14 @@ impl Panel {
                                         })
                                         .as_ref()
                                 });
-                                let (clicked, row) =
-                                    render_row(ui, item, thumbnail, index, self.selection == index);
+                                let (clicked, row) = render_row(
+                                    ui,
+                                    item,
+                                    thumbnail,
+                                    index,
+                                    self.selection == index,
+                                    &self.query,
+                                );
                                 if clicked.is_some() {
                                     action = clicked;
                                 }
@@ -347,23 +374,55 @@ impl Panel {
                         && pointer_moved
                     {
                         self.selection = index;
+                        self.search_focused = false;
+                        ui.clear_focus();
                     }
                 }
 
                 if let Some(notice) = &self.notice {
                     ui.text(notice).line_clamp(2).muted();
                 }
+                if let Some((undo_id, message)) = &self.undo {
+                    let undo_id = *undo_id;
+                    let message = message.clone();
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.text(message).text_size(11).muted();
+                            if ui.button("Undo").small().primary().clicked() {
+                                action = Some(Action::UndoDelete(undo_id));
+                                self.undo = None;
+                            }
+                        });
+                }
                 ui.separator();
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    let modifier = if cfg!(target_os = "macos") {
-                        "⌘"
+                    let pin_key = if cfg!(target_os = "macos") {
+                        "⌘P"
                     } else {
-                        "Ctrl+"
+                        "Ctrl+P"
                     };
-                    ui.text(format_args!(
-                        "↑↓ Select   Enter Paste   F2 Preview   {modifier}P Pin   Esc Close"
-                    ))
-                    .muted();
+                    let number_keys = if cfg!(target_os = "macos") {
+                        "⌘1–9"
+                    } else {
+                        "Ctrl+1–9"
+                    };
+                    for (key, label) in [
+                        ("↑↓", "Select"),
+                        ("Enter", "Paste"),
+                        ("F2", "Preview"),
+                        (pin_key, "Pin"),
+                        (number_keys, "Paste"),
+                        ("Esc", "Close"),
+                    ] {
+                        ui.row().items_center().gap(3).children(|ui| {
+                            ui.kbd(key);
+                            ui.text(label).text_size(10).muted();
+                        });
+                    }
                     ui.spacer();
                     if ui
                         .button(if update_available {
@@ -393,13 +452,15 @@ fn render_row(
     thumbnail: Option<&Bitmap>,
     index: usize,
     selected: bool,
+    query: &str,
 ) -> (Option<Action>, cpui::Response) {
     let mut action = None;
     let accent = ui.theme().accent;
     let surface = ui.theme().surface;
     let hover = ui.theme().muted;
     let border = ui.theme().border;
-    let exact = exact_time(item.copied_at);
+    let shortcut_color = ui.theme().muted_foreground;
+    let exact = exact_time(item.activity_at);
     let (_, row) = ui
         .row()
         .w_fill()
@@ -425,14 +486,7 @@ fn render_row(
                     if let Some(thumbnail) = thumbnail {
                         ui.image(thumbnail).alt(&item.preview).size(36, 34);
                     } else {
-                        let icon = match item.category.as_str() {
-                            "code" if is_terminal_output(&item.preview) => IconName::Terminal,
-                            "code" => IconName::FileCode,
-                            "link" => IconName::Link,
-                            "image" => IconName::Image,
-                            "file" => IconName::Files,
-                            _ => IconName::FileText,
-                        };
+                        let icon = content_icon(item, &item.preview);
                         ui.icon(icon).size(17);
                     }
                 });
@@ -442,24 +496,15 @@ fn render_row(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                ui.text(if summary.is_empty() {
+                let summary = if summary.is_empty() {
                     "Whitespace"
                 } else {
                     &summary
-                })
-                .font(if item.category == "code" {
-                    FontKind::Mono
-                } else {
-                    FontKind::Ui
-                })
-                .text_size(13)
-                .w_fill()
-                .truncate();
-                ui.text(metadata(item))
-                    .text_size(10)
-                    .muted()
-                    .w_fill()
-                    .truncate();
+                };
+                let summary_response =
+                    highlighted_summary(ui, summary, query, item.category == "code");
+                ui.tooltip(&summary_response, summary);
+                metadata_line(ui, item);
             });
 
             if selected {
@@ -512,16 +557,120 @@ fn render_row(
                 ui.text(format_args!("{modifier}{}", index + 1))
                     .font(FontKind::Mono)
                     .text_size(10)
-                    .muted();
+                    .text_color(shortcut_color);
             }
         });
     if let Some(exact) = exact {
-        ui.tooltip(&row, exact);
+        let copied = exact_time(item.copied_at).unwrap_or_else(|| "at an unknown time".into());
+        ui.tooltip(
+            &row,
+            format_args!("Last activity {exact} · copied {copied}"),
+        );
     }
     (
         action.or_else(|| row.clicked().then_some(Action::Paste(item.id))),
         row,
     )
+}
+
+fn highlighted_summary(ui: &mut Ui<'_>, summary: &str, query: &str, code: bool) -> cpui::Response {
+    let query = query.trim();
+    let needle = query.to_ascii_lowercase();
+    let found = (!needle.is_empty())
+        .then(|| summary.to_ascii_lowercase().find(&needle))
+        .flatten();
+    let highlight = ui.theme().accent.alpha(0.27);
+    ui.rich_text::<()>(|runs| {
+        if code {
+            if let Some(start) = found {
+                let end = start + query.len();
+                if summary.is_char_boundary(start) && summary.is_char_boundary(end) {
+                    runs.text(&summary[..start]).mono();
+                    runs.text(&summary[start..end])
+                        .mono()
+                        .bg(highlight)
+                        .font_bold();
+                    runs.text(&summary[end..]).mono();
+                } else {
+                    runs.text(summary).mono();
+                }
+            } else {
+                runs.text(summary).mono();
+            }
+        } else if let Some(start) = found {
+            let end = start + query.len();
+            if summary.is_char_boundary(start) && summary.is_char_boundary(end) {
+                runs.text(&summary[..start]);
+                runs.text(&summary[start..end]).bg(highlight).font_bold();
+                runs.text(&summary[end..]);
+            } else {
+                runs.text(summary);
+            }
+        } else {
+            runs.text(summary);
+        }
+    })
+    .w_fill()
+    .truncate()
+    .text_size(13)
+    .response()
+}
+
+fn metadata_line(ui: &mut Ui<'_>, item: &Item) {
+    let time = relative_time(item.activity_at);
+    let source = item.source_app.as_deref().filter(|value| {
+        !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("unknown source")
+    });
+    let size = useful_size(item);
+    let color = ui.theme().muted_foreground;
+    ui.rich_text::<()>(|runs| {
+        runs.bold(time).text_color(color);
+        if let Some(source) = source {
+            runs.text(" · ");
+            runs.text(source).muted();
+        }
+        if let Some(size) = size {
+            runs.text(" · ").muted();
+            runs.text(size).muted();
+        }
+    })
+    .w_fill()
+    .truncate()
+    .text_size(10);
+}
+
+fn useful_size(item: &Item) -> Option<String> {
+    if let Some(count) = item.file_count {
+        return Some(if count == 1 {
+            "1 file".into()
+        } else {
+            format!("{count} files")
+        });
+    }
+    let bytes = item.size_bytes?;
+    if bytes < 1024 {
+        return None;
+    }
+    Some(if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    })
+}
+
+fn content_icon(item: &Item, summary: &str) -> IconName {
+    match item.category.as_str() {
+        "code" if is_terminal_output(summary) || is_command(summary) => IconName::Terminal,
+        "code" => IconName::FileCode,
+        "link" => IconName::Link,
+        "image" => IconName::Image,
+        "file" => IconName::Files,
+        _ if is_hash_or_id(summary) => IconName::Hash,
+        _ if is_path(summary) => IconName::Folder,
+        _ if is_command(summary) => IconName::Terminal,
+        _ if item.size_bytes.is_some_and(|bytes| bytes >= 512) => IconName::AlignJustify,
+        _ => IconName::Text,
+    }
 }
 
 fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName, active: bool) -> bool {
@@ -536,7 +685,7 @@ fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName, active: bool) -> bo
 }
 
 fn history_rows(items: &[Item], group_terminal: bool) -> Vec<Row> {
-    let now = chrono::Local::now().date_naive();
+    let today = chrono::Local::now().date_naive();
     let mut section = None;
     let mut rows = Vec::with_capacity(items.len() + 4);
     let section_for = |item: &Item| {
@@ -545,12 +694,13 @@ fn history_rows(items: &[Item], group_terminal: bool) -> Vec<Row> {
         }
         let day = chrono::DateTime::from_timestamp_millis(item.activity_at)
             .map(|date| date.with_timezone(&chrono::Local).date_naive());
-        if day == Some(now) {
-            "Today"
-        } else if day.is_some() && day == now.pred_opt() {
-            "Yesterday"
-        } else {
-            "Earlier"
+        let Some(day) = day else { return "Older" };
+        match (today - day).num_days() {
+            age if age <= 0 => "Today",
+            1 => "Yesterday",
+            2..=6 => "This week",
+            7..=30 => "This month",
+            _ => "Older",
         }
     };
     let mut index = 0;
@@ -567,7 +717,7 @@ fn history_rows(items: &[Item], group_terminal: bool) -> Vec<Row> {
             && is_terminal_output(&item.preview)
         {
             while let Some(next) = items.get(end) {
-                let gap = items[end - 1].copied_at.saturating_sub(next.copied_at);
+                let gap = items[end - 1].activity_at.saturating_sub(next.activity_at);
                 if section_for(next) != label
                     || next.source_app != item.source_app
                     || next.category != "code"
@@ -608,6 +758,28 @@ fn relative_time(timestamp: i64) -> String {
     if minutes < 1 {
         return "Just now".into();
     }
+    if minutes < 60 {
+        return format!(
+            "{minutes} minute{} ago",
+            if minutes == 1 { "" } else { "s" }
+        );
+    }
+    let today = chrono::Local::now().date_naive();
+    if let Some(day) = chrono::DateTime::from_timestamp_millis(timestamp)
+        .map(|date| date.with_timezone(&chrono::Local).date_naive())
+    {
+        let age = (today - day).num_days();
+        if age == 1 {
+            let time = chrono::DateTime::from_timestamp_millis(timestamp)
+                .map(|date| {
+                    date.with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            return format!("Yesterday {time}");
+        }
+    }
     let (count, unit) = match minutes {
         525_600.. => (minutes / 525_600, "year"),
         43_200.. => (minutes / 43_200, "month"),
@@ -616,20 +788,6 @@ fn relative_time(timestamp: i64) -> String {
         _ => (minutes, "minute"),
     };
     format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
-}
-
-fn metadata(item: &Item) -> String {
-    let source = item.source_app.as_deref().unwrap_or("Unknown source");
-    let size = match (item.file_count, item.size_bytes) {
-        (Some(1), _) => "1 file".to_owned(),
-        (Some(count), _) => format!("{count} files"),
-        (_, Some(bytes)) if bytes >= 1_048_576 => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
-        (_, Some(bytes)) if bytes >= 1024 => format!("{:.1} KB", bytes as f64 / 1024.0),
-        (_, Some(bytes)) => format!("{bytes} B"),
-        _ => "Unknown size".to_owned(),
-    };
-    let copied = relative_time(item.copied_at);
-    format!("{source} · {size} · {copied}")
 }
 
 #[cfg(test)]

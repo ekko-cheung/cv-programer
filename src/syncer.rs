@@ -116,7 +116,11 @@ fn sync(state: &AppState, cfg: &Settings, bucket: &Bucket) -> Result<Report, Str
     let max_bytes = cfg.sync.max_blob_mb * 1024 * 1024;
     for u in store.pending_uploads(&cfg.sync.categories).map_err(dberr)? {
         let too_big = if u.kind == "image" {
-            match u.blob.as_deref().map(fs::read) {
+            let bytes = u.blob.as_deref().map(|path| {
+                let _images = state.images.lock().unwrap();
+                fs::read(path)
+            });
+            match bytes {
                 Some(Ok(bytes)) if bytes.len() as u64 <= max_bytes => {
                     put(bucket, &blob_key(&u.hash), &bytes)?;
                     false
