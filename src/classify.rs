@@ -64,9 +64,7 @@ pub fn special_category(text: &str) -> Option<&'static str> {
             .is_match(text)
     {
         Some(LINK)
-    } else if is_terminal_output(text) {
-        Some(CODE)
-    } else if is_command(text) || is_hash_or_id(text) || is_path(text) {
+    } else if is_terminal_output(text) || is_command(text) || is_hash_or_id(text) || is_path(text) {
         Some(CODE)
     } else {
         None
