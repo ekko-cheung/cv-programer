@@ -237,6 +237,7 @@ impl DesktopApp {
                 .size(600, 700)
                 .min_size(520, 480),
         );
+        app.focus_window(settings_window());
         let events = self.events.as_ref().unwrap().clone();
         std::thread::spawn(move || events.send(Event::Credential(Ok(s3::load_secret().is_some()))));
     }
@@ -260,6 +261,7 @@ impl DesktopApp {
                 .skip_taskbar(true)
                 .transparent(appearance.glass),
         );
+        app.focus_window(panel_window());
     }
 
     fn panel_action(&mut self, ui: &mut Ui<'_>, action: panel::Action) -> Result<(), String> {
