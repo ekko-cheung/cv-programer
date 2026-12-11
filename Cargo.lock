@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "cv-programer"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "attohttpc",
  "base64",
