@@ -259,7 +259,7 @@ impl DesktopApp {
                 .decorations(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
-                .transparent(appearance.glass),
+                .transparent(true),
         );
         app.focus_window(panel_window());
     }

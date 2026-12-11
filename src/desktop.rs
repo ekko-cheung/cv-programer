@@ -233,6 +233,11 @@ pub fn glass(ui: &cpui::Ui<'_>) -> bool {
     effect.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
+    effect.setWantsLayer(true);
+    if let Some(layer) = effect.layer() {
+        layer.setCornerRadius(16.0);
+        layer.setMasksToBounds(true);
+    }
     // CPUI draws into a sublayer of the content view. A child view would cover that sublayer.
     parent.addSubview_positioned_relativeTo(&effect, NSWindowOrderingMode::Below, Some(content));
     true
@@ -240,5 +245,51 @@ pub fn glass(ui: &cpui::Ui<'_>) -> bool {
 
 #[cfg(target_os = "windows")]
 pub fn glass(ui: &cpui::Ui<'_>) -> bool {
-    window_vibrancy::apply_acrylic(ui, Some((0, 0, 0, 0))).is_ok()
+    if window_vibrancy::apply_acrylic(ui, Some((0, 0, 0, 0))).is_err() {
+        return false;
+    }
+    if round_window_region(ui) {
+        true
+    } else {
+        let _ = window_vibrancy::clear_acrylic(ui);
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn round_window_region(ui: &cpui::Ui<'_>) -> bool {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+        UI::WindowsAndMessaging::GetWindowRect,
+    };
+
+    let Ok(handle) = ui.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = handle.hwnd.get() as _;
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return false;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+
+    let diameter = (32.0 * ui.scale_factor()).round() as i32;
+    let region = unsafe { CreateRoundRectRgn(0, 0, width, height, diameter, diameter) };
+    if region.is_null() {
+        return false;
+    }
+    if unsafe { SetWindowRgn(hwnd, region, 1) } == 0 {
+        unsafe { DeleteObject(region) };
+        return false;
+    }
+    true
 }

@@ -171,6 +171,7 @@ impl Panel {
             1.0
         };
         let background = ui.theme().background.alpha(opacity);
+        let border = ui.theme().border;
         let pointer = ui.input().pointer;
         let pointer_moved = std::mem::replace(&mut self.pointer, pointer) != pointer;
         let mut action = None;
@@ -241,6 +242,8 @@ impl Panel {
             .fill()
             .p(12)
             .gap(8)
+            .rounded(16)
+            .border(1, border)
             .bg(background)
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
