@@ -10,6 +10,7 @@ use crate::{
     store::{Item, Store},
 };
 
+const PANEL_RADIUS: f32 = 16.0;
 const CATEGORIES: [(&str, &str); 6] = [
     ("", "All"),
     ("text", "Text"),
@@ -39,7 +40,10 @@ enum Row {
 #[derive(Default)]
 pub struct Panel {
     appearance: Appearance,
+    #[cfg(target_os = "macos")]
     glass: Option<bool>,
+    #[cfg(windows)]
+    glass: desktop::Glass,
     query: String,
     category: usize,
     items: Vec<Item>,
@@ -162,6 +166,9 @@ impl Panel {
             return Some(Action::Close);
         }
 
+        #[cfg(windows)]
+        let glass = self.appearance.glass && self.glass.show(ui, PANEL_RADIUS);
+        #[cfg(target_os = "macos")]
         let glass = *self
             .glass
             .get_or_insert_with(|| self.appearance.glass && desktop::glass(ui));
@@ -242,7 +249,7 @@ impl Panel {
             .fill()
             .p(12)
             .gap(8)
-            .rounded(16)
+            .rounded(PANEL_RADIUS)
             .border(1, border)
             .bg(background)
             .children(|ui| {
