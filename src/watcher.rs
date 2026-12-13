@@ -113,7 +113,8 @@ impl ClipboardHandler for Handler {
         let Some(item) = capture(state, data, copied_at, source_app) else {
             return;
         };
-        if let Err(e) = state.store.upsert(item) {
+        let expiry = state.settings.lock().unwrap().sensitive_expiry_secs;
+        if let Err(e) = state.store.upsert_with_expiry(item, expiry) {
             eprintln!("store error: {e}");
             return;
         }

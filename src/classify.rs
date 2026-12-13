@@ -8,6 +8,57 @@ pub const IMAGE: &str = "image";
 pub const FILE: &str = "file";
 pub const LINK: &str = "link";
 
+pub fn is_sensitive_text(text: &str) -> bool {
+    static ASSIGNMENT: OnceLock<Regex> = OnceLock::new();
+    let assignments = ASSIGNMENT.get_or_init(|| {
+        Regex::new(
+            r#"(?im)^[ \t]*(?:export[ \t]+)?["']?(password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token)["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"'`,;]{6,}))"#,
+        )
+        .unwrap()
+    });
+    for captures in assignments.captures_iter(text) {
+        let key = captures.get(1).unwrap().as_str().to_ascii_lowercase();
+        let value = captures
+            .get(2)
+            .or_else(|| captures.get(3))
+            .or_else(|| captures.get(4))
+            .unwrap()
+            .as_str();
+        if value.contains(['(', ')']) || value.contains("::") {
+            continue;
+        }
+        if matches!(key.as_str(), "password" | "passwd" | "pwd" | "passphrase")
+            || value.len() >= 16
+            || value.chars().any(|ch| ch.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let known_secret = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|\b(?:AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})\b|\bBearer\s+[A-Za-z0-9._~+/-]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)",
+        )
+        .unwrap()
+    })
+    .is_match(text);
+    if known_secret {
+        return true;
+    }
+
+    let value = text.trim();
+    value.len() >= 16
+        && value.len() <= 512
+        && !value.chars().any(char::is_whitespace)
+        && !is_hash_or_id(value)
+        && !is_path(value)
+        && !url_re().is_match(value)
+        && value.chars().any(|ch| ch.is_ascii_lowercase())
+        && value.chars().any(|ch| ch.is_ascii_uppercase())
+        && value.chars().any(|ch| ch.is_ascii_digit())
+}
+
 fn url_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^(https?|ftp|ssh|git)://\S+$").unwrap())

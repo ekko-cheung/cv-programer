@@ -234,7 +234,10 @@ fn sync(state: &AppState, cfg: &Settings, bucket: &Bucket) -> Result<Report, Str
                     created: remote.created,
                     source_app: remote.source_app,
                 };
-                if store.insert_remote(&item).map_err(dberr)? {
+                if store
+                    .insert_remote_with_expiry(&item, cfg.sensitive_expiry_secs)
+                    .map_err(dberr)?
+                {
                     rep.downloaded += 1;
                 }
             }

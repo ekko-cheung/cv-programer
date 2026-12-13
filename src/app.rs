@@ -45,6 +45,7 @@ impl AppState {
             .and_then(|value| serde_json::from_str::<Settings>(&value).ok())
             .unwrap_or_default()
             .sanitized();
+        store.apply_sensitive_expiry(settings.sensitive_expiry_secs)?;
         Ok(Arc::new(Self {
             store,
             settings: Mutex::new(settings),
@@ -66,9 +67,13 @@ impl AppState {
             return Err(error.to_string());
         }
         let max = settings.max_items;
+        let sensitive_expiry = settings.sensitive_expiry_secs;
         *self.settings.lock().unwrap() = settings;
         self.sync_dirty.store(true, Ordering::Relaxed);
         let _images = self.images.lock().unwrap();
+        self.store
+            .apply_sensitive_expiry(sensitive_expiry)
+            .map_err(|error| error.to_string())?;
         self.store.prune(max).map_err(|error| error.to_string())
     }
 
@@ -214,6 +219,7 @@ impl DesktopApp {
             }
         }
         watcher::spawn(self.state.clone(), events.clone());
+        crate::expiry::spawn(self.state.clone(), events.clone());
         syncer::spawn(self.state.clone(), events.clone());
         self.desktop = Some(desktop);
         self.events = Some(events);

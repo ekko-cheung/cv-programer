@@ -3,6 +3,15 @@ use std::collections::BTreeMap;
 
 pub const MIN_ITEMS: i64 = 50;
 pub const MAX_ITEMS: i64 = 20_000;
+pub const DEFAULT_SENSITIVE_EXPIRY_SECS: u64 = 15 * 60;
+pub const SENSITIVE_EXPIRY_OPTIONS: [(u64, &str); 6] = [
+    (0, "Off"),
+    (60, "1 minute"),
+    (5 * 60, "5 minutes"),
+    (15 * 60, "15 minutes"),
+    (60 * 60, "1 hour"),
+    (24 * 60 * 60, "1 day"),
+];
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default)]
@@ -97,6 +106,8 @@ pub struct Settings {
     pub sync: SyncConfig,
     pub appearance: Appearance,
     pub disable_auto_update_check: bool,
+    /// How long detected passwords, keys, and tokens stay in local history; 0 disables expiry.
+    pub sensitive_expiry_secs: u64,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -119,6 +130,7 @@ impl Default for Settings {
             sync: SyncConfig::default(),
             appearance: Appearance::default(),
             disable_auto_update_check: false,
+            sensitive_expiry_secs: DEFAULT_SENSITIVE_EXPIRY_SECS,
             extra: BTreeMap::new(),
         }
     }
@@ -132,6 +144,12 @@ impl Settings {
         self.appearance.font_mono = clean_font(&self.appearance.font_mono);
         self.sync.interval_secs = self.sync.interval_secs.clamp(60, 3600);
         self.sync.max_blob_mb = self.sync.max_blob_mb.clamp(1, 100);
+        if !SENSITIVE_EXPIRY_OPTIONS
+            .iter()
+            .any(|(seconds, _)| *seconds == self.sensitive_expiry_secs)
+        {
+            self.sensitive_expiry_secs = DEFAULT_SENSITIVE_EXPIRY_SECS;
+        }
         self.sync
             .categories
             .retain(|c| SYNC_CATEGORIES.contains(&c.as_str()));

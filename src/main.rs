@@ -4,6 +4,7 @@ mod app;
 mod classify;
 mod clipboard_metadata;
 mod desktop;
+mod expiry;
 mod panel;
 mod panel_preview;
 mod s3;

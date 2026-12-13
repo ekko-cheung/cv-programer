@@ -1,7 +1,7 @@
 use cpui::{Key, KeyCode, Shortcut, Ui};
 
 use crate::{
-    settings::{MAX_ITEMS, MIN_ITEMS, SYNC_CATEGORIES, Settings},
+    settings::{MAX_ITEMS, MIN_ITEMS, SENSITIVE_EXPIRY_OPTIONS, SYNC_CATEGORIES, Settings},
     syncer,
     updates::{self, Updates},
 };
@@ -101,6 +101,20 @@ impl SettingsView {
                                     .w(130)
                                     .aria_label("History size");
                             });
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text("Sensitive clip expiry");
+                                ui.select(
+                                    &mut self.form.sensitive_expiry_secs,
+                                    &SENSITIVE_EXPIRY_OPTIONS,
+                                )
+                                .w(150);
+                            });
+                        ui.text("Detected passwords, keys, and tokens are excluded from sync.")
+                            .muted();
                     });
 
                     ui.card().w_fill().gap(8).children(|ui| {

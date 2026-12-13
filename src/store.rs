@@ -68,6 +68,8 @@ pub struct DeletedItem {
     sync: i64,
     synced: i64,
     copies: i64,
+    sensitive: bool,
+    expires_at: Option<i64>,
 }
 
 const PREVIEW_CHARS: usize = 300;
@@ -117,6 +119,13 @@ impl Store {
                 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
             |ctx| Ok(crate::classify::special_category(ctx.get_raw(0).as_str()?)),
         )?;
+        conn.create_scalar_function(
+            "sensitive_clip",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(crate::classify::is_sensitive_text(ctx.get_raw(0).as_str()?) as i64),
+        )?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512;
              CREATE TABLE IF NOT EXISTS items(
@@ -130,7 +139,9 @@ impl Store {
                hash TEXT NOT NULL UNIQUE,
                created INTEGER NOT NULL,
                pinned INTEGER NOT NULL DEFAULT 0,
-               sync INTEGER NOT NULL DEFAULT 0
+               sync INTEGER NOT NULL DEFAULT 0,
+               sensitive INTEGER NOT NULL DEFAULT 0,
+               expires_at INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_items_created ON items(created DESC);
              CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -164,6 +175,30 @@ impl Store {
         if !has_column("copied_at")? {
             tx.execute("ALTER TABLE items ADD COLUMN copied_at INTEGER", [])?;
             tx.execute("UPDATE items SET copied_at=created", [])?;
+        }
+        if !has_column("sensitive")? {
+            tx.execute(
+                "ALTER TABLE items ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_column("expires_at")? {
+            tx.execute("ALTER TABLE items ADD COLUMN expires_at INTEGER", [])?;
+        }
+        if tx.execute(
+            "INSERT OR IGNORE INTO kv VALUES ('sensitive_clip_sync_exclusion', '1')",
+            [],
+        )? == 1
+        {
+            tx.execute(
+                "UPDATE items SET sensitive=1 WHERE kind='text' AND sensitive_clip(content)=1",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_deletes(uuid)
+                 SELECT uuid FROM items WHERE sensitive=1 AND synced=1",
+                [],
+            )?;
         }
         if tx.execute(
             "INSERT OR IGNORE INTO kv VALUES ('cpui_terminal_and_git_categories', '1')",
@@ -232,18 +267,33 @@ impl Store {
     }
 
     /// Inserts a new item, or bumps an existing one with the same hash to the top.
+    #[cfg(test)]
     pub fn upsert(&self, it: NewItem) -> rusqlite::Result<()> {
+        self.upsert_with_expiry(it, 0)
+    }
+
+    pub fn upsert_with_expiry(
+        &self,
+        it: NewItem,
+        sensitive_expiry_secs: u64,
+    ) -> rusqlite::Result<()> {
+        let sensitive = it.kind == "text" && crate::classify::is_sensitive_text(&it.content);
+        let expires_at = sensitive_expiry_secs
+            .checked_mul(1000)
+            .and_then(|ttl| i64::try_from(ttl).ok())
+            .filter(|_| sensitive)
+            .map(|ttl| it.copied_at.saturating_add(ttl));
         let c = self.conn.lock().unwrap();
         let bumped = c.execute(
-            "UPDATE items SET created=MAX(created,?1), copied_at=MAX(COALESCE(copied_at,created),?1), source_app=CASE WHEN ?1>=COALESCE(copied_at,created) THEN COALESCE(?2,source_app) ELSE source_app END, copies=copies+1 WHERE hash=?3",
-            params![it.copied_at, it.source_app, it.hash],
+            "UPDATE items SET created=MAX(created,?1), copied_at=MAX(COALESCE(copied_at,created),?1), source_app=CASE WHEN ?1>=COALESCE(copied_at,created) THEN COALESCE(?2,source_app) ELSE source_app END, copies=copies+1, sensitive=?3, expires_at=?4 WHERE hash=?5",
+            params![it.copied_at, it.source_app, sensitive, expires_at, it.hash],
         )?;
         if bumped == 0 {
             let preview: String = it.content.chars().take(PREVIEW_CHARS).collect();
             c.execute(
-                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",
-                params![uuid::Uuid::new_v4().to_string(), it.kind, it.category, preview, it.content, it.blob, it.hash, it.copied_at, it.source_app],
+                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,sensitive,expires_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11)",
+                params![uuid::Uuid::new_v4().to_string(), it.kind, it.category, preview, it.content, it.blob, it.hash, it.copied_at, it.source_app, sensitive, expires_at],
             )?;
         }
         Ok(())
@@ -344,7 +394,7 @@ impl Store {
         let row: Option<DeletedItem> = tx
             .query_row(
                 "SELECT id, uuid, kind, category, preview, content, blob, hash, created,
-                        copied_at, source_app, pinned, sync, synced, copies
+                        copied_at, source_app, pinned, sync, synced, copies, sensitive, expires_at
                    FROM items WHERE id=?1",
                 [id],
                 |row| {
@@ -364,6 +414,8 @@ impl Store {
                         sync: row.get(12)?,
                         synced: row.get(13)?,
                         copies: row.get(14)?,
+                        sensitive: row.get::<_, i64>(15)? != 0,
+                        expires_at: row.get(16)?,
                     })
                 },
             )
@@ -405,22 +457,24 @@ impl Store {
         let sync = item.sync != 0 || synced;
         let restored = if id_is_free {
             tx.execute(
-                "INSERT INTO items(id,uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced,copies)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                "INSERT INTO items(id,uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced,copies,sensitive,expires_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 params![
                     item.id, item.uuid, item.kind, item.category, item.preview, item.content,
                     item.blob, item.hash, item.created, item.copied_at, item.source_app,
                     item.pinned, sync, if synced { 0 } else { item.synced }, item.copies,
+                    item.sensitive, item.expires_at,
                 ],
             )?
         } else {
             tx.execute(
-                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced,copies)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced,copies,sensitive,expires_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     item.uuid, item.kind, item.category, item.preview, item.content,
                     item.blob, item.hash, item.created, item.copied_at, item.source_app,
                     item.pinned, sync, if synced { 0 } else { item.synced }, item.copies,
+                    item.sensitive, item.expires_at,
                 ],
             )?
         };
@@ -484,6 +538,77 @@ impl Store {
         Ok(())
     }
 
+    pub fn apply_sensitive_expiry(&self, ttl_secs: u64) -> rusqlite::Result<()> {
+        if ttl_secs == 0 {
+            return Ok(());
+        }
+        let ttl_ms = i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        self.conn.lock().unwrap().execute(
+            "UPDATE items SET expires_at=COALESCE(copied_at,created)+?1
+             WHERE sensitive=1 AND expires_at IS NULL",
+            [ttl_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn next_expiry_at(&self) -> rusqlite::Result<Option<i64>> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT MIN(expires_at) FROM items WHERE expires_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    /// Deletes all expired clips and creates sync tombstones for items already uploaded.
+    pub fn delete_expired(&self, now: i64) -> rusqlite::Result<usize> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let rows = {
+            let mut st = tx.prepare(
+                "SELECT id,uuid,kind,hash,synced FROM items
+                 WHERE expires_at IS NOT NULL AND expires_at<=?1",
+            )?;
+            st.query_map([now], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (id, uuid, _, _, synced) in &rows {
+            if *synced == 1 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO pending_deletes(uuid) VALUES(?1)",
+                    [uuid],
+                )?;
+            }
+            tx.execute("DELETE FROM items WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
+
+        let mut blobs = Vec::new();
+        for (_, _, kind, hash, _) in &rows {
+            if kind == "image" {
+                blobs.push(hash.as_str());
+            }
+        }
+        for hash in blobs {
+            let referenced: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE hash=?1)",
+                [hash],
+                |row| row.get(0),
+            )?;
+            if !referenced {
+                self.remove_blob(hash);
+            }
+        }
+        Ok(rows.len())
+    }
+
     pub fn get_kv(&self, key: &str) -> Option<String> {
         let c = self.conn.lock().unwrap();
         c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0))
@@ -523,7 +648,7 @@ impl Store {
     pub fn pending_uploads(&self, categories: &[String]) -> rusqlite::Result<Vec<Upload>> {
         let c = self.conn.lock().unwrap();
         let mut sql = String::from(
-            "SELECT id, uuid, kind, history_category(category,kind,content), content, hash, COALESCE(copied_at,created), source_app FROM items WHERE synced=0 AND kind!='file' AND (sync=1",
+            "SELECT id, uuid, kind, history_category(category,kind,content), content, hash, COALESCE(copied_at,created), source_app FROM items WHERE synced=0 AND sensitive=0 AND kind!='file' AND (sync=1",
         );
         if !categories.is_empty() {
             sql.push_str(&format!(
@@ -562,7 +687,16 @@ impl Store {
     }
 
     /// Adds an item pulled from the bucket. Returns false if it (or identical content) already exists.
+    #[cfg(test)]
     pub fn insert_remote(&self, it: &Upload) -> rusqlite::Result<bool> {
+        self.insert_remote_with_expiry(it, 0)
+    }
+
+    pub fn insert_remote_with_expiry(
+        &self,
+        it: &Upload,
+        sensitive_expiry_secs: u64,
+    ) -> rusqlite::Result<bool> {
         let c = self.conn.lock().unwrap();
         let exists: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM items WHERE uuid=?1)",
@@ -573,10 +707,16 @@ impl Store {
             return Ok(false);
         }
         let preview: String = it.content.chars().take(PREVIEW_CHARS).collect();
+        let sensitive = it.kind == "text" && crate::classify::is_sensitive_text(&it.content);
+        let expires_at = sensitive_expiry_secs
+            .checked_mul(1000)
+            .and_then(|ttl| i64::try_from(ttl).ok())
+            .filter(|_| sensitive)
+            .map(|ttl| it.created.saturating_add(ttl));
         let n = c.execute(
-            "INSERT OR IGNORE INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,sync,synced)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,1)",
-            params![it.uuid, it.kind, it.category, preview, it.content, it.blob, it.hash, it.created, it.source_app],
+            "INSERT OR IGNORE INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,sync,synced,sensitive,expires_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,1,?10,?11)",
+            params![it.uuid, it.kind, it.category, preview, it.content, it.blob, it.hash, it.created, it.source_app, sensitive, expires_at],
         )?;
         Ok(n > 0)
     }
