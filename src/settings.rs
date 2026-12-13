@@ -55,6 +55,7 @@ impl Default for SyncConfig {
 pub struct Appearance {
     /// Translucent, blurred panel background (needs a transparent window, applied when the panel opens).
     pub glass: bool,
+    pub compact: bool,
     /// Surface opacity over the blur, 30–95 (%).
     pub glass_opacity: u32,
     /// CSS font-family list tried before the system UI font; empty keeps the default.
@@ -67,6 +68,7 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             glass: false,
+            compact: false,
             glass_opacity: 70,
             font_ui: String::new(),
             font_mono: String::new(),

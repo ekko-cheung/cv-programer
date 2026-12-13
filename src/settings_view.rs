@@ -105,6 +105,7 @@ impl SettingsView {
 
                     ui.card().w_fill().gap(8).children(|ui| {
                         ui.heading("Appearance");
+                        ui.checkbox(&mut self.form.appearance.compact, "Compact history");
                         ui.checkbox(&mut self.form.appearance.glass, "Glass effect");
                         ui.row().w_fill().items_center().gap(10).children(|ui| {
                             ui.text(format_args!(

@@ -25,6 +25,8 @@ pub struct Item {
     pub file_count: Option<i64>,
     pub pinned: bool,
     pub sync: bool,
+    pub synced: i64,
+    pub copies: i64,
 }
 
 /// An item as exchanged with the remote bucket.
@@ -65,6 +67,7 @@ pub struct DeletedItem {
     pinned: i64,
     sync: i64,
     synced: i64,
+    copies: i64,
 }
 
 const PREVIEW_CHARS: usize = 300;
@@ -73,6 +76,16 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn search_pattern(query: &str) -> String {
+    format!(
+        "%{}%",
+        query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
 }
 
 impl Store {
@@ -136,6 +149,12 @@ impl Store {
         if !has_column("synced")? {
             tx.execute(
                 "ALTER TABLE items ADD COLUMN synced INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_column("copies")? {
+            tx.execute(
+                "ALTER TABLE items ADD COLUMN copies INTEGER NOT NULL DEFAULT 1",
                 [],
             )?;
         }
@@ -216,7 +235,7 @@ impl Store {
     pub fn upsert(&self, it: NewItem) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         let bumped = c.execute(
-            "UPDATE items SET created=MAX(created,?1), copied_at=?1, source_app=?2 WHERE hash=?3",
+            "UPDATE items SET created=MAX(created,?1), copied_at=MAX(COALESCE(copied_at,created),?1), source_app=CASE WHEN ?1>=COALESCE(copied_at,created) THEN COALESCE(?2,source_app) ELSE source_app END, copies=copies+1 WHERE hash=?3",
             params![it.copied_at, it.source_app, it.hash],
         )?;
         if bumped == 0 {
@@ -237,13 +256,7 @@ impl Store {
         limit: i64,
     ) -> rusqlite::Result<Vec<Item>> {
         let c = self.conn.lock().unwrap();
-        let like = format!(
-            "%{}%",
-            query
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
+        let like = search_pattern(query);
         let mut st = c.prepare(
             "SELECT id, kind, history_category(category,kind,content),
                     CASE WHEN ?4='' THEN preview
@@ -255,7 +268,7 @@ impl Store {
                     hash, COALESCE(copied_at,created), source_app,
                     CASE WHEN kind='text' THEN length(CAST(content AS BLOB)) END,
                     CASE WHEN kind='file' THEN length(content)-length(replace(content,char(10),''))+1 END,
-                    pinned, sync, created
+                    pinned, sync, created, synced, copies
                FROM items WHERE (?1 IS NULL OR history_category(category,kind,content)=?1) AND content LIKE ?2 ESCAPE '\\'
               ORDER BY pinned DESC, created DESC LIMIT ?3",
         )?;
@@ -277,6 +290,8 @@ impl Store {
                 file_count: r.get(8)?,
                 pinned: r.get::<_, i64>(9)? != 0,
                 sync: r.get::<_, i64>(10)? != 0,
+                synced: r.get(12)?,
+                copies: r.get(13)?,
             })
         })?;
         let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -329,7 +344,7 @@ impl Store {
         let row: Option<DeletedItem> = tx
             .query_row(
                 "SELECT id, uuid, kind, category, preview, content, blob, hash, created,
-                        copied_at, source_app, pinned, sync, synced
+                        copied_at, source_app, pinned, sync, synced, copies
                    FROM items WHERE id=?1",
                 [id],
                 |row| {
@@ -348,6 +363,7 @@ impl Store {
                         pinned: row.get(11)?,
                         sync: row.get(12)?,
                         synced: row.get(13)?,
+                        copies: row.get(14)?,
                     })
                 },
             )
@@ -389,22 +405,22 @@ impl Store {
         let sync = item.sync != 0 || synced;
         let restored = if id_is_free {
             tx.execute(
-                "INSERT INTO items(id,uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                "INSERT INTO items(id,uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced,copies)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 params![
                     item.id, item.uuid, item.kind, item.category, item.preview, item.content,
                     item.blob, item.hash, item.created, item.copied_at, item.source_app,
-                    item.pinned, sync, if synced { 0 } else { item.synced },
+                    item.pinned, sync, if synced { 0 } else { item.synced }, item.copies,
                 ],
             )?
         } else {
             tx.execute(
-                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                "INSERT INTO items(uuid,kind,category,preview,content,blob,hash,created,copied_at,source_app,pinned,sync,synced,copies)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     item.uuid, item.kind, item.category, item.preview, item.content,
                     item.blob, item.hash, item.created, item.copied_at, item.source_app,
-                    item.pinned, sync, if synced { 0 } else { item.synced },
+                    item.pinned, sync, if synced { 0 } else { item.synced }, item.copies,
                 ],
             )?
         };
@@ -445,10 +461,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn counts(&self) -> rusqlite::Result<Vec<(String, i64)>> {
+    pub fn counts(&self, query: &str) -> rusqlite::Result<Vec<(String, i64)>> {
         let c = self.conn.lock().unwrap();
-        let mut st = c.prepare("SELECT history_category(category,kind,content) AS display_category, COUNT(*) FROM items GROUP BY display_category")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut st = c.prepare("SELECT history_category(category,kind,content) AS display_category, COUNT(*) FROM items WHERE content LIKE ?1 ESCAPE '\\' GROUP BY display_category")?;
+        let rows = st.query_map([search_pattern(query)], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect()
     }
 

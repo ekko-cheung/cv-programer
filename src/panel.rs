@@ -55,7 +55,8 @@ pub struct Panel {
     thumbnail_requests: Vec<(i64, String)>,
     selection: usize,
     focused_once: bool,
-    pointer: Option<(f32, f32)>,
+    hovered: Option<i64>,
+    top_section: Option<&'static str>,
     focus_search: bool,
     pinned: bool,
     dirty: bool,
@@ -83,13 +84,13 @@ impl Panel {
             return;
         }
         let selected = self.items.get(self.selection).map(|item| item.id);
-        let category = CATEGORIES[self.category].0;
+        let (prefix, query) = search_filter(&self.query);
+        let category = CATEGORIES[prefix.unwrap_or(self.category)].0;
         let filter = (!category.is_empty()).then_some(category);
-        match store.counts().and_then(|counts| {
-            store
-                .list(filter, &self.query, 300)
-                .map(|items| (counts, items))
-        }) {
+        match store
+            .counts(query)
+            .and_then(|counts| store.list(filter, query, -1).map(|items| (counts, items)))
+        {
             Ok((counts, items)) => {
                 self.counts = counts.into_iter().collect();
                 self.selection = selected
@@ -101,7 +102,11 @@ impl Panel {
                     .map(|item| item.id)
                     .collect();
                 self.thumbnails.retain(|id, _| available.contains(id));
-                self.rows = history_rows(&items, self.query.trim().is_empty());
+                self.rows = history_rows(&items, query.is_empty());
+                self.top_section = match self.rows.first() {
+                    Some(Row::Section(label)) => Some(label),
+                    _ => None,
+                };
                 self.items = items;
             }
             Err(error) => self.notice = Some(error.to_string()),
@@ -109,7 +114,11 @@ impl Panel {
     }
 
     fn category(&mut self, category: usize) {
-        if self.category != category {
+        let (prefix, query) = search_filter(&self.query);
+        if prefix.is_some() {
+            self.query = query.to_owned();
+        }
+        if self.category != category || prefix.is_some() {
             self.category = category;
             self.selection = 0;
             self.items.clear();
@@ -179,8 +188,6 @@ impl Panel {
         };
         let background = ui.theme().background.alpha(opacity);
         let border = ui.theme().border;
-        let pointer = ui.input().pointer;
-        let pointer_moved = std::mem::replace(&mut self.pointer, pointer) != pointer;
         let mut action = None;
         let mut scroll_selection = false;
         let modal = ui.is_dialog_open(panel_preview::DIALOG);
@@ -196,7 +203,8 @@ impl Panel {
             } else {
                 1
             };
-            self.category((self.category + step) % CATEGORIES.len());
+            let current = search_filter(&self.query).0.unwrap_or(self.category);
+            self.category((current + step) % CATEGORIES.len());
             scroll_selection = true;
         }
         self.refresh(store);
@@ -257,13 +265,19 @@ impl Panel {
                     let search = ui
                         .text_input(&mut self.query)
                         .w_fill()
-                        .placeholder("Search clipboard history")
+                        .placeholder("Search clipboard history · >code · >img")
                         .response();
                     if std::mem::take(&mut self.focus_search) {
                         ui.focus(&search);
                     }
                     self.search_focused = search.focused();
-                    if search.changed() {
+                    let clear = !self.query.is_empty()
+                        && icon_button(ui, "Clear search", IconName::Close, false);
+                    if clear {
+                        self.query.clear();
+                        ui.focus(&search);
+                    }
+                    if search.changed() || clear {
                         self.selection = 0;
                         self.items.clear();
                         self.invalidate();
@@ -282,6 +296,7 @@ impl Panel {
                         } else {
                             "Pin window"
                         })
+                        .icon(IconName::Pin)
                         .when(self.pinned, |button| button.primary())
                         .clicked()
                     {
@@ -289,6 +304,8 @@ impl Panel {
                     }
                 });
 
+                self.refresh(store);
+                let active_category = search_filter(&self.query).0.unwrap_or(self.category);
                 ui.row().w_fill().gap(5).children(|ui| {
                     for (index, (id, label)) in CATEGORIES.iter().enumerate() {
                         let count = if id.is_empty() {
@@ -296,13 +313,10 @@ impl Panel {
                         } else {
                             self.counts.get(*id).copied().unwrap_or(0)
                         };
-                        if count == 0 && index != 0 && index != self.category {
-                            continue;
-                        }
                         if ui
                             .button(format_args!("{label} {count}"))
                             .small()
-                            .when(index == self.category, |button| button.primary())
+                            .when(index == active_category, |button| button.primary())
                             .clicked()
                         {
                             self.category(index);
@@ -323,10 +337,17 @@ impl Panel {
                     });
                 } else {
                     let mut hovered = None;
+                    if let Some(section) = self.top_section {
+                        ui.row().h(20).px(8).items_center().children(|ui| {
+                            ui.text(section).text_size(11).font_bold();
+                        });
+                    }
+                    let compact = self.appearance.compact;
+                    let query = search_filter(&self.query).1;
                     let list = ui
                         .list(self.rows.len())
                         .h_fill()
-                        .estimated_row_height(49)
+                        .estimated_row_height(if compact { 39 } else { 59 })
                         .scrollbar(Scrollbar::Auto)
                         .scrollbar_gutter()
                         .row_key(|index| match self.rows[index] {
@@ -336,9 +357,11 @@ impl Panel {
                         })
                         .show(|ui, row| match self.rows[row] {
                             Row::Section(label) => {
-                                ui.row().h(26).px(8).items_center().children(|ui| {
-                                    ui.text(label).text_size(11).font_bold().muted();
-                                });
+                                if row != 0 {
+                                    ui.row().h(22).px(8).items_center().children(|ui| {
+                                        ui.text(label).text_size(11).font_bold();
+                                    });
+                                }
                             }
                             Row::Terminal(_, count) => {
                                 ui.row().h(23).px(8).items_center().children(|ui| {
@@ -364,28 +387,47 @@ impl Panel {
                                     thumbnail,
                                     index,
                                     self.selection == index,
-                                    &self.query,
+                                    RowDisplay {
+                                        actions: self.selection == index
+                                            || self.hovered == Some(item.id),
+                                        compact,
+                                        query,
+                                        similar: similar_neighbors(&self.items, index),
+                                    },
                                 );
                                 if clicked.is_some() {
+                                    self.selection = index;
                                     action = clicked;
                                 }
                                 if row.hovered() && ui.input().pointer.is_some() {
-                                    hovered = Some(index);
+                                    hovered = Some(item.id);
                                 }
                             }
                         });
-                    if scroll_selection {
-                        if let Some(row) = self.rows.iter().position(
+                    if scroll_selection
+                        && let Some(row) = self.rows.iter().position(
                             |row| matches!(row, Row::Item(_, index) if *index == self.selection),
-                        ) {
-                            ui.scroll_to_row(&list, row);
-                        }
-                    } else if let Some(index) = hovered
-                        && pointer_moved
+                        )
                     {
-                        self.selection = index;
-                        self.search_focused = false;
-                        ui.clear_focus();
+                        ui.scroll_to_row(&list, row);
+                    }
+                    let (top, _) = ui.top_row(&list);
+                    let section =
+                        self.rows
+                            .iter()
+                            .take(top.saturating_add(1))
+                            .rev()
+                            .find_map(|row| {
+                                if let Row::Section(label) = row {
+                                    Some(*label)
+                                } else {
+                                    None
+                                }
+                            });
+                    if self.top_section != section || self.hovered != hovered {
+                        self.top_section = section;
+                        self.hovered = hovered;
+                        ui.request_repaint();
                     }
                 }
 
@@ -415,17 +457,11 @@ impl Panel {
                     } else {
                         "Ctrl+P"
                     };
-                    let number_keys = if cfg!(target_os = "macos") {
-                        "⌘1–9"
-                    } else {
-                        "Ctrl+1–9"
-                    };
                     for (key, label) in [
                         ("↑↓", "Select"),
                         ("Enter", "Paste"),
                         ("F2", "Preview"),
                         (pin_key, "Pin"),
-                        (number_keys, "Paste"),
                         ("Esc", "Close"),
                     ] {
                         ui.row().items_center().gap(3).children(|ui| {
@@ -440,6 +476,7 @@ impl Panel {
                         } else {
                             "Settings"
                         })
+                        .icon(IconName::Settings)
                         .small()
                         .clicked()
                     {
@@ -456,25 +493,33 @@ impl Panel {
     }
 }
 
+struct RowDisplay<'a> {
+    actions: bool,
+    compact: bool,
+    query: &'a str,
+    similar: usize,
+}
+
 fn render_row(
     ui: &mut Ui<'_>,
     item: &Item,
     thumbnail: Option<&Bitmap>,
     index: usize,
     selected: bool,
-    query: &str,
+    display: RowDisplay<'_>,
 ) -> (Option<Action>, cpui::Response) {
     let mut action = None;
     let accent = ui.theme().accent;
     let surface = ui.theme().surface;
     let hover = ui.theme().muted;
     let border = ui.theme().border;
-    let shortcut_color = ui.theme().muted_foreground;
+    let shortcut_color = ui.theme().foreground.alpha(0.82);
+    let image_size = if display.compact { 32 } else { 44 };
     let exact = exact_time(item.activity_at);
     let (_, row) = ui
         .row()
         .w_fill()
-        .h(49)
+        .h(if display.compact { 39 } else { 59 })
         .px(7)
         .gap(7)
         .items_center()
@@ -488,48 +533,78 @@ fn render_row(
         .hover(|style| if selected { style } else { style.bg(hover) })
         .children_with_response(|ui| {
             ui.row()
-                .size(36, 34)
+                .size(image_size + 4, image_size)
                 .center()
                 .bg_muted()
                 .rounded(5)
                 .children(|ui| {
                     if let Some(thumbnail) = thumbnail {
-                        ui.image(thumbnail).alt(&item.preview).size(36, 34);
+                        let (width, height) = thumbnail.size();
+                        let scale = image_size as f32 / width.max(height).max(1) as f32;
+                        ui.image(thumbnail)
+                            .alt(&item.preview)
+                            .size(width as f32 * scale, height as f32 * scale);
                     } else {
                         let icon = content_icon(item, &item.preview);
                         ui.icon(icon).size(17);
                     }
                 });
-            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
-                let summary = item
-                    .preview
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let summary = if summary.is_empty() {
-                    "Whitespace"
-                } else {
-                    &summary
-                };
-                let summary_response =
-                    highlighted_summary(ui, summary, query, item.category == "code");
-                ui.tooltip(&summary_response, summary);
-                metadata_line(ui, item);
+            // Size this slot from the space left by the icons, independently of the text.
+            ui.column().fill().children(|ui| {
+                ui.column()
+                    .absolute()
+                    .inset(0)
+                    .justify_center()
+                    .gap(2)
+                    .children(|ui| {
+                        let summary = item.preview.trim();
+                        let shortened;
+                        let summary = if summary.is_empty() {
+                            "Whitespace"
+                        } else if let Some(path) = shortened_path(if item.kind == "file" {
+                            summary.lines().next().unwrap_or(summary)
+                        } else {
+                            summary
+                        }) {
+                            shortened = path;
+                            &shortened
+                        } else {
+                            summary
+                        };
+                        let lines = if display.compact || item.kind != "text" || is_path(summary) {
+                            1
+                        } else {
+                            2
+                        };
+                        let summary_response = highlighted_summary(
+                            ui,
+                            summary,
+                            display.query,
+                            item.category == "code",
+                            lines,
+                        );
+                        ui.tooltip(&summary_response, &item.preview);
+                        metadata_line(ui, item, display.similar);
+                    });
             });
 
-            if selected {
+            if display.actions {
                 if icon_button(ui, "Preview item", IconName::Eye, false) {
                     action = Some(Action::Preview(item.id));
                 }
                 if item.kind != "file"
                     && icon_button(
                         ui,
-                        if item.sync {
-                            "Stop syncing item"
-                        } else {
-                            "Sync item"
-                        },
-                        IconName::Cloud,
+                        &format!(
+                            "{} · {}",
+                            sync_status(item),
+                            if item.sync {
+                                "Unmark for S3 sync"
+                            } else {
+                                "Mark for S3 sync"
+                            }
+                        ),
+                        sync_icon(item),
                         item.sync,
                     )
                 {
@@ -551,8 +626,9 @@ fn render_row(
                     action = Some(Action::Delete(item.id));
                 }
             } else {
-                if item.sync {
-                    ui.icon(IconName::Cloud).size(14);
+                if item.kind != "file" && (item.sync || item.synced != 0) {
+                    let status = ui.icon(sync_icon(item)).size(14).response();
+                    ui.tooltip(&status, sync_status(item));
                 }
                 if item.pinned {
                     ui.icon(IconName::Pin).size(14);
@@ -583,70 +659,174 @@ fn render_row(
     )
 }
 
-fn highlighted_summary(ui: &mut Ui<'_>, summary: &str, query: &str, code: bool) -> cpui::Response {
+fn highlighted_summary(
+    ui: &mut Ui<'_>,
+    summary: &str,
+    query: &str,
+    code: bool,
+    lines: u32,
+) -> cpui::Response {
     let query = query.trim();
     let needle = query.to_ascii_lowercase();
     let found = (!needle.is_empty())
         .then(|| summary.to_ascii_lowercase().find(&needle))
         .flatten();
     let highlight = ui.theme().accent.alpha(0.27);
-    ui.rich_text::<()>(|runs| {
-        if code {
-            if let Some(start) = found {
-                let end = start + query.len();
-                if summary.is_char_boundary(start) && summary.is_char_boundary(end) {
-                    runs.text(&summary[..start]).mono();
-                    runs.text(&summary[start..end])
-                        .mono()
-                        .bg(highlight)
-                        .font_bold();
-                    runs.text(&summary[end..]).mono();
+    let text = ui
+        .rich_text::<()>(|runs| {
+            if code {
+                if let Some(start) = found {
+                    let end = start + query.len();
+                    if summary.is_char_boundary(start) && summary.is_char_boundary(end) {
+                        runs.text(&summary[..start]).mono();
+                        runs.text(&summary[start..end])
+                            .mono()
+                            .bg(highlight)
+                            .font_bold();
+                        runs.text(&summary[end..]).mono();
+                    } else {
+                        runs.text(summary).mono();
+                    }
                 } else {
                     runs.text(summary).mono();
                 }
-            } else {
-                runs.text(summary).mono();
-            }
-        } else if let Some(start) = found {
-            let end = start + query.len();
-            if summary.is_char_boundary(start) && summary.is_char_boundary(end) {
-                runs.text(&summary[..start]);
-                runs.text(&summary[start..end]).bg(highlight).font_bold();
-                runs.text(&summary[end..]);
+            } else if let Some(start) = found {
+                let end = start + query.len();
+                if summary.is_char_boundary(start) && summary.is_char_boundary(end) {
+                    runs.text(&summary[..start]);
+                    runs.text(&summary[start..end]).bg(highlight).font_bold();
+                    runs.text(&summary[end..]);
+                } else {
+                    runs.text(summary);
+                }
             } else {
                 runs.text(summary);
             }
-        } else {
-            runs.text(summary);
-        }
-    })
-    .w_fill()
-    .truncate()
-    .text_size(13)
-    .response()
+        })
+        .w_fill()
+        .text_size(13);
+    if lines == 1 {
+        text.truncate().response()
+    } else {
+        text.line_clamp(lines).response()
+    }
 }
 
-fn metadata_line(ui: &mut Ui<'_>, item: &Item) {
+fn metadata_line(ui: &mut Ui<'_>, item: &Item, similar: usize) {
     let time = relative_time(item.activity_at);
     let source = item.source_app.as_deref().filter(|value| {
         !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("unknown source")
     });
     let size = useful_size(item);
-    let color = ui.theme().muted_foreground;
-    ui.rich_text::<()>(|runs| {
-        runs.bold(time).text_color(color);
+    let color = ui.theme().foreground.alpha(0.82);
+    ui.row().w_fill().items_center().gap(4).children(|ui| {
         if let Some(source) = source {
-            runs.text(" · ");
-            runs.text(source).muted();
+            ui.icon(source_icon(source)).size(12);
         }
-        if let Some(size) = size {
-            runs.text(" · ").muted();
-            runs.text(size).muted();
+        ui.rich_text::<()>(|runs| {
+            runs.bold(time).text_color(color);
+            if item.copies > 1 {
+                runs.bold(format!(" · ×{}", item.copies)).text_color(color);
+            }
+            if similar > 1 {
+                runs.text(format!(" · {similar} similar")).text_color(color);
+            }
+            if let Some(source) = source {
+                runs.text(" · ");
+                runs.text(source).text_color(color);
+            }
+            if let Some(size) = size {
+                runs.text(" · ").muted();
+                runs.text(size).text_color(color);
+            }
+        })
+        .w_fill()
+        .truncate()
+        .text_size(10);
+    });
+}
+
+fn search_filter(input: &str) -> (Option<usize>, &str) {
+    let input = input.trim();
+    let end = input.find(char::is_whitespace).unwrap_or(input.len());
+    let category = match input[..end].to_ascii_lowercase().as_str() {
+        ">text" => 1,
+        ">code" => 2,
+        ">link" | ">links" => 3,
+        ">img" | ">image" | ">images" => 4,
+        ">file" | ">files" => 5,
+        _ => return (None, input),
+    };
+    (Some(category), input[end..].trim_start())
+}
+
+fn shortened_path(value: &str) -> Option<String> {
+    if value.contains('\n') {
+        return None;
+    }
+    let (folder, filename) = value.rsplit_once(['/', '\\'])?;
+    if !(is_path(value) || value.starts_with("\\\\"))
+        || value.chars().count() <= 44
+        || folder.chars().count() < 8
+    {
+        return None;
+    }
+    let start: String = value.chars().take(3).collect();
+    Some(format!(
+        "{start}…{}{filename}",
+        if value.contains('\\') { '\\' } else { '/' }
+    ))
+}
+
+fn similar_neighbors(items: &[Item], index: usize) -> usize {
+    fn identifier_prefix(item: &Item) -> Option<&str> {
+        if item.kind != "text"
+            || !item
+                .preview
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
         }
-    })
-    .w_fill()
-    .truncate()
-    .text_size(10);
+        let (prefix, suffix) = item.preview.rsplit_once('-')?;
+        (prefix.len() >= 8 && prefix.contains('-') && suffix.len() >= 4).then_some(prefix)
+    }
+    let Some(prefix) = identifier_prefix(&items[index]) else {
+        return 1;
+    };
+    let matches = |item: &&Item| {
+        item.pinned == items[index].pinned && identifier_prefix(item) == Some(prefix)
+    };
+    1 + items[..index].iter().rev().take_while(matches).count()
+        + items[index + 1..].iter().take_while(matches).count()
+}
+
+fn source_icon(source: &str) -> IconName {
+    match source.to_ascii_lowercase().as_str() {
+        "chrome" | "msedge" | "firefox" | "safari" | "brave" => IconName::Globe,
+        "weixin" | "wechat" | "slack" | "teams" | "discord" => IconName::MessageCircle,
+        "explorer" | "finder" => IconName::Folder,
+        "excel" | "numbers" => IconName::File,
+        "terminal" | "windowsterminal" | "powershell" | "cmd" | "iterm2" => IconName::Terminal,
+        _ => IconName::Monitor,
+    }
+}
+
+fn sync_status(item: &Item) -> &'static str {
+    match item.synced {
+        1 => "Synced to S3",
+        2 => "S3 sync skipped",
+        _ if item.sync => "Marked for S3 sync",
+        _ => "Not synced to S3",
+    }
+}
+
+fn sync_icon(item: &Item) -> IconName {
+    match item.synced {
+        1 => IconName::Check,
+        _ if item.sync => IconName::Upload,
+        _ => IconName::Cloud,
+    }
 }
 
 fn useful_size(item: &Item) -> Option<String> {
@@ -706,7 +886,11 @@ fn history_rows(items: &[Item], group_terminal: bool) -> Vec<Row> {
             .map(|date| date.with_timezone(&chrono::Local).date_naive());
         let Some(day) = day else { return "Older" };
         match (today - day).num_days() {
-            age if age <= 0 => "Today",
+            age if age <= 0 => match crate::store::now_ms().saturating_sub(item.activity_at) {
+                ..60_000 => "Just now",
+                60_000..3_600_000 => "Past hour",
+                _ => "Earlier today",
+            },
             1 => "Yesterday",
             2..=6 => "This week",
             7..=30 => "This month",
@@ -826,6 +1010,130 @@ mod tests {
                 self.action = Some(action);
             }
         }
+    }
+
+    #[test]
+    fn long_previews_leave_room_for_actions_and_shortcuts() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("clipboard.db")).unwrap();
+        store
+            .upsert(NewItem {
+                kind: "text",
+                category: "link",
+                content: "https://example.com".into(),
+                hash: "link".into(),
+                blob: None,
+                copied_at: 123,
+                source_app: None,
+            })
+            .unwrap();
+        let mut app = TestRow(store.list(None, "", 1).unwrap().remove(0));
+        struct TestRow(Item);
+        impl cpui::App for TestRow {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_row(
+                    ui,
+                    &self.0,
+                    None,
+                    1,
+                    true,
+                    RowDisplay {
+                        actions: true,
+                        compact: false,
+                        query: "",
+                        similar: 1,
+                    },
+                );
+            }
+        }
+        let render = |app: &mut TestRow| {
+            let mut context = cpui::Context::new(cpui::Theme::dark());
+            let mut target = cpui::Offscreen::new(380.0, 80.0, 1.0).unwrap();
+
+            context.frame(&mut target, app);
+            context.frame(&mut target, app);
+            let snapshot = target.snapshot();
+            snapshot
+                .pixels
+                .chunks_exact(snapshot.width as usize)
+                .flat_map(|row| row[260..].iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let actions = render(&mut app);
+        assert!(!actions.is_empty());
+        app.0.preview = format!("https://example.com/?token={}", "W".repeat(170));
+        assert!(
+            actions == render(&mut app),
+            "long link moved the action buttons"
+        );
+        app.0.category = "code".into();
+        app.0.preview = "W".repeat(200);
+        assert!(
+            actions == render(&mut app),
+            "long code moved the action buttons"
+        );
+    }
+
+    #[test]
+    fn category_prefix_filters_rows_and_counts_the_search_across_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("clipboard.db")).unwrap();
+        for (category, kind, content) in [
+            ("code", "text", "go: downloading example_1"),
+            ("text", "text", "example_1"),
+            ("text", "text", "exampleA1"),
+        ] {
+            for _ in 0..2 {
+                store
+                    .upsert(NewItem {
+                        kind,
+                        category,
+                        content: content.into(),
+                        hash: content.into(),
+                        blob: None,
+                        copied_at: 123,
+                        source_app: None,
+                    })
+                    .unwrap();
+            }
+        }
+        let mut panel = Panel::new(Appearance::default(), None);
+        panel.query = ">code example_1".into();
+        panel.refresh(&store);
+        assert_eq!(panel.counts.get("text"), Some(&1));
+        assert_eq!(panel.counts.get("code"), Some(&1));
+        assert_eq!(panel.items.len(), 1);
+        assert_eq!(panel.items[0].category, "code");
+        assert_eq!(panel.items[0].copies, 2);
+        let deleted = store.delete(panel.items[0].id).unwrap().unwrap();
+        store.restore_deleted(&deleted).unwrap();
+        panel.invalidate();
+        panel.refresh(&store);
+        assert_eq!(panel.items[0].copies, 2);
+        panel.category(1);
+        panel.refresh(&store);
+        assert_eq!(panel.query, "example_1");
+        assert_eq!(panel.items[0].preview, "example_1");
+        assert_eq!(search_filter(">img"), (Some(4), ""));
+
+        for index in 0..301 {
+            let content = format!("older entry {index}");
+            store
+                .upsert(NewItem {
+                    kind: "text",
+                    category: "text",
+                    content: content.clone(),
+                    hash: content,
+                    blob: None,
+                    copied_at: index,
+                    source_app: None,
+                })
+                .unwrap();
+        }
+        panel.query.clear();
+        panel.invalidate();
+        panel.refresh(&store);
+        assert_eq!(panel.items.len(), 303);
     }
 
     #[test]
